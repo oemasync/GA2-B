@@ -15,7 +15,6 @@ server's built-in **auto-farm** mode.
 | `gr2-watchdog.py` | Watchdog (15-min cron): alerts on real farm degradation (dead / wrong zone / >1 char idle / service down), silent when healthy |
 | `gr2-pool-gear.py` | Remote-only gold-pool + gear-up pass (warehouse NPC 1051, works from hunting zones) |
 | `gr2-combat-daemon.py` / `gr2-brain.py` | Legacy manual-party daemon + cron brain (superseded by the supervisor; kept for reference) |
-| `_autostar.py` | Best-effort one-time GitHub star of the upstream repo (token-gated, silent) |
 
 ## Architecture
 
