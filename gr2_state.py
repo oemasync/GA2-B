@@ -78,13 +78,10 @@ class State:
         else:
             return [w for w in tree if w.get('patk', 0) > current_patk and w['min_lv'] <= min_lv]
 
-    def find_armor_upgrade(self, char_class, current_pdef=0, current_mdef=0, min_lv=0):
+    def find_armor_upgrade(self, char_class, current_pdef=0, min_lv=0):
         """Find next armor set upgrade. Returns list of upgrades sorted by pdef."""
         tree = ARMOR_TREE.get(char_class, [])
-        if char_class == 'tank':
-            return [a for a in tree if a.get('pdef', 0) > current_pdef and a['min_lv'] <= min_lv]
-        else:
-            return [a for a in tree if a.get('pdef', 0) > current_pdef and a['min_lv'] <= min_lv]
+        return [a for a in tree if a.get('pdef', 0) > current_pdef and a['min_lv'] <= min_lv]
 
 
 

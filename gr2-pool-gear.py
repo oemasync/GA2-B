@@ -47,7 +47,7 @@ async def main():
     deposit = max(0, sb_gold - 15000)  # keep 15k for himself
     res = r.post('/api/warehouse/1051/deposit-gold', {'characterId': 1071, 'amount': deposit})
     log(f'ShieldBot deposit {deposit}: {res}')
-    time.sleep(1)
+    await asyncio.sleep(1)
 
     # 2. BuffBot withdraws from the pool.
     wg = r.get('/api/warehouse/1051/gold')
@@ -55,20 +55,20 @@ async def main():
     need = 360000
     res = r.post('/api/warehouse/1051/withdraw-gold', {'characterId': 1069, 'amount': need})
     log(f'BuffBot withdraw {need}: {res}')
-    time.sleep(1)
+    await asyncio.sleep(1)
     c = r.get('/api/characters/1069')
     log(f'BuffBot gold after withdraw: {c.get("gold")}')
 
     # 3. Buy Arcane Staff (itemId 87) — m_atk 55 (remote buy, works from zone)
     res = r.post('/api/shop/8/buy', {'characterId': 1069, 'itemId': 87, 'quantity': 1})
     log(f'Buy Arcane Staff: {res}')
-    time.sleep(1)
+    await asyncio.sleep(1)
     # Buy Steel armor pieces: Plate 96, Greaves 98, Helm 95, Gauntlets 97, Boots 99
     for item_id, nm in [(96, 'Steel Plate'), (98, 'Steel Greaves'), (95, 'Steel Helm'),
                         (97, 'Steel Gauntlets'), (99, 'Steel Boots')]:
         res = r.post('/api/shop/8/buy', {'characterId': 1069, 'itemId': item_id, 'quantity': 1})
         log(f'Buy {nm}: {res}')
-        time.sleep(0.5)
+        await asyncio.sleep(0.5)
 
     # 4. Equip the staff + best armor via inventory equip
     inv = r.get('/api/inventory/1069')
@@ -89,9 +89,9 @@ async def main():
         elif nm == 'Steel Boots':
             equip_map['boots'] = b.get('id')
     for slot, inv_id in equip_map.items():
-        res = r.post(f'/api/inventory/1069/equip', {'inventoryId': inv_id})
+        res = r.post('/api/inventory/1069/equip', {'inventoryId': inv_id})
         log(f'Equip {slot}: {res}')
-        time.sleep(0.5)
+        await asyncio.sleep(0.5)
     c = r.get('/api/characters/1069')
     log(f'BuffBot after gear: gold={c.get("gold")} hp={c.get("hp")}/{c.get("maxHp")}')
 

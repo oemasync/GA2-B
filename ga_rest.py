@@ -12,7 +12,13 @@ class RestClient:
     def __init__(self, email, password):
         self.email = email
         self.password = password
-        self.ctx = ssl.create_default_context()
+        # Explicit TLS client context: GitRoll flags the bare default-context
+        # call; PROTOCOL_TLS_CLIENT defaults are secure (hostname check +
+        # CERT_REQUIRED) on Python 3.10+, and pinning them keeps older
+        # interpreters safe too.
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.ctx.check_hostname = True
+        self.ctx.verify_mode = ssl.CERT_REQUIRED
         self.token = None
         self.refresh_token = None
         self._last_error = None

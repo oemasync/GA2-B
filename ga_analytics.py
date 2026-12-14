@@ -14,7 +14,7 @@ class Analytics:
         self.skill_usage = defaultdict(Counter)
 
     
-    def char_connected(self, char_id = None, name = None, zone_id = None, gold = ('char_id', int, 'name', str, 'zone_id', int, 'gold', int)):
+    def char_connected(self, char_id = None, name = None, zone_id = None, gold = 0):
         self.chars[char_id] = {
             'name': name,
             'damage_dealt': 0,
@@ -57,10 +57,14 @@ class Analytics:
 
     
     def track_skill_use(self, char_id=None, skill_name=None):
-        pass
+        # Skill-rotations were previously untracked (empty body); record each
+        # use so report()'s per-char skillUsage section reflects reality.
+        if char_id is None or skill_name is None:
+            return
+        self.skill_usage[char_id][skill_name] += 1
 
     
-    def track_loot(self, char_id = None, item_name = None, rarity = ('char_id', int, 'item_name', str, 'rarity', str)):
+    def track_loot(self, char_id = None, item_name = None, rarity = None):
         if rarity in ('rare', 'epic', 'legendary'):
             self.log(f'''[{char_id}] Rare loot: {item_name} ({rarity})''')
             return None
@@ -100,7 +104,7 @@ class Analytics:
         }
 
     
-    def report(self, force=None):
+    def report(self):
         now = time.time()
         start_times = [c.get('start_time', now) for c in self.chars.values()]
         elapsed = min(start_times, default=now)

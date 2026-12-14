@@ -114,6 +114,17 @@ def log(msg):
         pass
 
 
+def _write_text_file(path, text):
+    """Synchronous file write; call via asyncio.to_thread from async code."""
+    with open(path, 'w') as f:
+        f.write(text)
+
+
+def _append_text_file(path, text):
+    """Synchronous file append; call via asyncio.to_thread from async code."""
+    with open(path, 'a') as f:
+        f.write(text)
+
 def snapshot(rest):
     chars = rest.get('/api/characters')
     if not isinstance(chars, list):
@@ -719,8 +730,7 @@ async def main():
         try:
             await asyncio.sleep(CYCLE_S)
             try:
-                with open(PID_FILE, 'w') as f:
-                    f.write(str(os.getpid()))
+                await asyncio.to_thread(_write_text_file, PID_FILE, str(os.getpid()))
             except OSError:
                 pass
             snap = snapshot(r)
@@ -767,13 +777,14 @@ async def main():
                 rates = report_rates(snap)
                 log(f'rates {json.dumps(rates)}')
                 try:
-                    with open(STATE_FILE, 'w') as f:
-                        json.dump({'ts': time.time(), 'chars': rates}, f, indent=1, default=str)
+                    await asyncio.to_thread(
+                        _write_text_file, STATE_FILE,
+                        json.dumps({'ts': time.time(), 'chars': rates}, indent=1, default=str))
                 except OSError:
                     pass
                 last_rate_log = time.time()
         except asyncio.CancelledError:
-            break
+            raise
         except Exception as e:
             log(f'cycle error: {e}')
             await asyncio.sleep(5)

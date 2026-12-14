@@ -31,6 +31,22 @@ if not CREDENTIALS:
     sys.exit(1)
 
 
+
+def _read_text(path):
+    """Synchronous text read; call via asyncio.to_thread from async code."""
+    with open(path) as f:
+        return f.read()
+
+
+def _pid_alive(pid):
+    """True if `pid` exists (signal 0); False otherwise."""
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
 async def main():
     # ─────────────────────────────────────────────────
     # 0a. CRON LOCK WATCHDOG — Remove stale .tick.lock
@@ -93,11 +109,9 @@ async def main():
     daemon_running = False
     if os.path.exists(daemon_pid_file):
         try:
-            with open(daemon_pid_file) as f:
-                pid = int(f.read().strip())
+            pid = int((await asyncio.to_thread(_read_text, daemon_pid_file)).strip())
             # Check if pid is alive and is our daemon
-            os.kill(pid, 0)  # signal 0 = check existence
-            daemon_running = True
+            daemon_running = _pid_alive(pid)
         except (OSError, ValueError):
             # PID stale — remove stale file
             try:
@@ -107,16 +121,17 @@ async def main():
     if not daemon_running:
         label = 'Autofarm supervisor' if os.path.exists(supervisor_script) else 'Combat daemon'
         print(f"  🔧 {label} not running — starting it...")
-        subprocess.Popen(
-            [sys.executable, daemon_script],
-            stdout=open(LOG_FILE, 'a'),
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
+        _log_fh = await asyncio.to_thread(open, LOG_FILE, 'a')
+        await asyncio.create_subprocess_exec(
+            sys.executable, daemon_script,
+            stdout=_log_fh,
+            stderr=asyncio.subprocess.STDOUT,
+            stdin=asyncio.subprocess.DEVNULL,
             start_new_session=True
         )
         print(f"  ✅ {label} launched (check logs: {LOG_FILE})")
     else:
-        pid = int(open(daemon_pid_file).read().strip())
+        pid = int((await asyncio.to_thread(_read_text, daemon_pid_file)).strip())
         print(f"  ✅ Supervisor/daemon running (PID {pid})")
 
     # ─────────────────────────────────────────────────
@@ -430,7 +445,7 @@ async def main():
             if body_armor_class == 'heavy':
                 armor_class = 'tank'
 
-        upgrades = state.find_armor_upgrade(armor_class, current_pdef, 0, lv)
+        upgrades = state.find_armor_upgrade(armor_class, current_pdef, lv)
         if upgrades:
             next_set = upgrades[0]
             pdef_gain = next_set.get('pdef', 0) - current_pdef
