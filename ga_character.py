@@ -2095,27 +2095,11 @@ class CharacterAgent:
         self.analytics.log(f"[{self.name}] Direct travel to {target}...")
         await self.ws_send(MSG_START_TRAVEL, {'path': [target]})
 
-    async def _recover_before_combat(self) -> bool:
-        """Critical-start recovery: rest/regen to safe HP/MP before engaging combat.
-        Used when character connects with HP below rest threshold.
-        Uses force-exit pattern (stop_attack → party:leave → auto-farm toggle)
-        to break server-side combat state, then tries rest with retry loop."""
-        hp_pct = self.hp / max(self.max_hp, 1)
-        self.analytics.log(f"[{self.name}] Critical HP ({hp_pct:.0%}) — recovery phase...")
-        recovered = False
-
-        # Set emergency grace immediately — prevents "not resting" error tracking
-        # during retry loop (expected rest rejections while server combat timer expires)
-        self._emergency_rest_until = time.time() + 30.0
-
-        # Step 1: Stop attack to break combat state
+    async def _recover_clear_combat_state(self):
+        """Steps 1-2: stop_attack + auto-farm toggle until rest can be tried."""
         await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
         self._target_attack_initiated = False
         await asyncio.sleep(1.0)
-
-        # Step 2: Try the full force-exit pattern if initial stop_attack wasn't
-        # enough (server may have stale auto-farm or invisible party state).
-        # Use auto-farm toggle with party-clearing fallback.
         await self.start_autofarm()
         await asyncio.sleep(0.5)
         if not self.is_autofarming:
@@ -2129,61 +2113,75 @@ class CharacterAgent:
         await self.stop_autofarm()
         await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
         await asyncio.sleep(7.0)  # Server combat timer needs ~6-10s
-
         self.is_in_combat = False
         self.is_autofarming = False
         self.monsters = []
         self._rest_blocked_until = 0
 
-        # Step 3: Try rest with retry loop (same pattern as _check_rest_needed force-exit)
+    async def _recover_try_rest_once(self):
+        """One rest attempt + 15s monitor. True if recovered."""
+        self._last_rest_attempt = time.time()
+        await self.ws_send(MSG_COMBAT_REST, {})
+        self.is_resting = True
+        self._hp_at_rest_start = self.hp
+        self._rest_start_time = time.time()
+        self.combat_state = 'RESTING'
+        await asyncio.sleep(0.5)
+        if not self.is_resting:
+            # Rest not accepted yet — extend grace and retry
+            self._emergency_rest_until = time.time() + 30.0
+            await asyncio.sleep(2.0)
+            return False
+        wait_start = time.time()
+        while time.time() - wait_start < 15.0:  # Max 15s rest window
+            await asyncio.sleep(1)
+            if self.is_dead:
+                return False
+            hp_pct = self.hp / max(self.max_hp, 1)
+            mp_pct = self.mp / max(self.max_mp, 1)
+            if hp_pct >= self.rest_hp_target and mp_pct >= self.rest_mp_target:
+                return True
+            if not self.is_resting:
+                break
+        return False
+
+    async def _recover_clear_after_interrupt(self):
+        """Cancel interrupted rest, then brief force-exit if monsters appeared."""
+        await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
+        self.is_resting = False
+        await asyncio.sleep(0.5)
+        if self.monsters:
+            await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
+            await asyncio.sleep(2.0)
+            await self.start_autofarm()
+            await asyncio.sleep(0.5)
+            await self.stop_autofarm()
+            await asyncio.sleep(3.0)
+            self.monsters = []
+            self.is_in_combat = False
+
+    async def _recover_before_combat(self) -> bool:
+        """Critical-start recovery: rest/regen to safe HP/MP before engaging combat.
+        Used when character connects with HP below rest threshold.
+        Uses force-exit pattern (stop_attack → party:leave → auto-farm toggle)
+        to break server-side combat state, then tries rest with retry loop."""
+        hp_pct = self.hp / max(self.max_hp, 1)
+        self.analytics.log(f"[{self.name}] Critical HP ({hp_pct:.0%}) — recovery phase...")
+        recovered = False
+        # Set emergency grace immediately — prevents "not resting" error tracking
+        # during retry loop (expected rest rejections while server combat timer expires)
+        self._emergency_rest_until = time.time() + 30.0
+        await self._recover_clear_combat_state()
         for _ in range(8):  # ~20s total with 2s sleep + 0.5s check
             if self.is_dead:
                 break
-            self._last_rest_attempt = time.time()
-            await self.ws_send(MSG_COMBAT_REST, {})
-            self.is_resting = True
-            self._hp_at_rest_start = self.hp
-            self._rest_start_time = time.time()
-            self.combat_state = 'RESTING'
-            await asyncio.sleep(0.5)
-            if self.is_resting:
-                # Rest accepted! Now monitor recovery
-                wait_start = time.time()
-                while time.time() - wait_start < 15.0:  # Max 15s rest window
-                    await asyncio.sleep(1)
-                    if self.is_dead:
-                        break
-                    hp_pct = self.hp / max(self.max_hp, 1)
-                    mp_pct = self.mp / max(self.max_mp, 1)
-                    if hp_pct >= self.rest_hp_target and mp_pct >= self.rest_mp_target:
-                        recovered = True
-                        break
-                    # If rest got interrupted (monsters attacked), retry the
-                    # force-exit pattern from scratch — don't count this as success
-                    if not self.is_resting:
-                        break
-                if recovered or self.is_dead:
-                    break
-                # Rest interrupted before reaching target — fall through to retry
-                # Cancel rest cleanly before next attempt
-                await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
-                self.is_resting = False
-                await asyncio.sleep(0.5)
-                # Brief force-exit again if we have monsters now
-                if self.monsters:
-                    await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
-                    await asyncio.sleep(2.0)
-                    await self.start_autofarm()
-                    await asyncio.sleep(0.5)
-                    await self.stop_autofarm()
-                    await asyncio.sleep(3.0)
-                    self.monsters = []
-                    self.is_in_combat = False
-            else:
-                # Rest not accepted yet — extend grace and retry
-                self._emergency_rest_until = time.time() + 30.0
-                await asyncio.sleep(2.0)
-
+            if await self._recover_try_rest_once():
+                recovered = True
+                break
+            if self.is_dead:
+                break
+            # Rest interrupted before reaching target — cancel and retry
+            await self._recover_clear_after_interrupt()
         await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
         self.is_resting = False
         hp_pct = self.hp / max(self.max_hp, 1)
