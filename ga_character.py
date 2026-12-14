@@ -498,6 +498,14 @@ class CharacterAgent:
             return True
         return False
 
+    def _handle_party_whisper(self, msg_type, payload):
+        """party:* (via _handle_party_event) / whisper:* tail segment."""
+        if msg_type.startswith('party:'):
+            self._handle_party_event(msg_type, payload)
+            return True
+        # Whispers are not acted on by the combat agent.
+        return msg_type.startswith('whisper:')
+
     def _handle_message(self, data: dict):
         msg_type = data.get('type', '')
         payload = data.get('payload', {})
@@ -519,10 +527,8 @@ class CharacterAgent:
             pass
         elif self._handle_travel_target(msg_type, payload):
             pass
-        elif msg_type.startswith('party:'):
-            self._handle_party_event(msg_type, payload)
-        elif msg_type.startswith('whisper:'):
-            pass  # Whispers are not acted on by the combat agent.
+        elif self._handle_party_whisper(msg_type, payload):
+            pass
 
 
     def _handle_monster_spawned(self, msg_type, payload):
@@ -1358,9 +1364,8 @@ class CharacterAgent:
                     # After reseed, continue to fight whatever we have
                     self._clean_monsters()
 
-            if not self.monsters:
-                if await self._tick_no_monsters():
-                    return
+            if not self.monsters and await self._tick_no_monsters():
+                return
             # Dispatch to role-specific handler
             if self.role == 'healer':
                 await self._healer_tick()
@@ -1386,9 +1391,8 @@ class CharacterAgent:
             zi_now = None
             if self.world and self.world.zones:
                 zi_now = self.world.zones.get(self.current_zone_id)
-            if (zi_now and zi_now.zone_type == 'city') or not self._hunting_zone_id:
-                if time.time() > getattr(self, '_travel_backoff', 0):
-                    await self._find_and_travel_hunting_zone()
+            if ((zi_now and zi_now.zone_type == 'city') or not self._hunting_zone_id) and time.time() > getattr(self, '_travel_backoff', 0):
+                await self._find_and_travel_hunting_zone()
 
     async def _tick_no_monsters_travel_guard(self):
         """True when tick handled (travel reset / travel sent)."""
@@ -1460,9 +1464,8 @@ class CharacterAgent:
             if self._hunting_zone_id and self.current_zone_id != self._hunting_zone_id:
                 await self._tick_no_monsters_travel_guard()
                 return
-            if self.combat_state != 'TRAVELING':
-                if await self._check_rest_needed():
-                    return  # Don't set IDLE if we're now resting
+            if self.combat_state != 'TRAVELING' and await self._check_rest_needed():
+                return  # Don't set IDLE if we're now resting
             if await self._tick_no_monsters_reseed():
                 return
             # If in a party, don't go IDLE — role handlers can use party leader's targets
@@ -1595,15 +1598,8 @@ class CharacterAgent:
         self._rest_start_time = time.time()  # Track duration for timeout
         self.combat_state = 'RESTING'
 
-    async def _check_rest_needed(self) -> bool:
-        """Rest if HP/MP too low. Returns True if resting.
-        Stops auto-attack first so we can rest (can't rest while in combat)."""
-        hp_pct = self.hp / max(self.max_hp, 1)
-        mp_pct = self.mp / max(self.max_mp, 1)
-        if self.is_resting:
-            return await self._rest_tick(hp_pct, mp_pct)
-        if self.is_in_combat:
-            return await self._force_exit_and_rest(hp_pct, mp_pct)
+    async def _check_rest_needed_passive(self, hp_pct, mp_pct):
+        """Passive/idle rest path. True when rest starts (or is blocked)."""
         # Don't retry rest too soon after a "cannot rest while in combat"
         # rejection (skipped during emergency grace — see _rest_pass_blocked).
         if self._rest_pass_blocked():
@@ -1620,6 +1616,17 @@ class CharacterAgent:
                 await self._rest_send_simple()
             return True
         return False
+
+    async def _check_rest_needed(self) -> bool:
+        """Rest if HP/MP too low. Returns True if resting.
+        Stops auto-attack first so we can rest (can't rest while in combat)."""
+        hp_pct = self.hp / max(self.max_hp, 1)
+        mp_pct = self.mp / max(self.max_mp, 1)
+        if self.is_resting:
+            return await self._rest_tick(hp_pct, mp_pct)
+        if self.is_in_combat:
+            return await self._force_exit_and_rest(hp_pct, mp_pct)
+        return await self._check_rest_needed_passive(hp_pct, mp_pct)
 
     async def _try_rest_once(self):
         """One rest attempt; True if accepted (extracted from force-exit)."""
@@ -1795,9 +1802,8 @@ class CharacterAgent:
             # If in combat while resting, cancel rest and fight — but keep
             # resting while below the HP target or inside the grace window
             # (fighting at low HP drains more HP in a rest-cancel loop).
-            if self.is_in_combat or self.monsters or self.is_autofarming:
-                if await self._rest_cancel_if_threat():
-                    return False
+            if (self.is_in_combat or self.monsters or self.is_autofarming) and await self._rest_cancel_if_threat():
+                return False
             # If taking damage while resting, cancel rest — same keep-resting
             # rules, plus baseline reset during grace.
             if self.hp < self._hp_at_rest_start:
@@ -2747,9 +2753,9 @@ class CharacterAgent:
         force_recheck = self._tank_recheck_counter >= 3
 
         target = None
-        if self.current_target and not force_recheck:
-            if any(m.get('id') == self.current_target.get('id') for m in self.monsters):
-                target = self.current_target
+        if (self.current_target and not force_recheck
+                and any(m.get('id') == self.current_target.get('id') for m in self.monsters)):
+            target = self.current_target
 
         if not target:
             target = self._tank_select_target()
@@ -2872,19 +2878,23 @@ class CharacterAgent:
             target = self._select_best_target()
         return target
 
-    async def _healer_tick(self):
-        """Healer combat — keep party alive first, DPS when safe."""
+    async def _healer_tick_pre(self, hp_pct):
+        """Early-exit gates for the healer tick. True = tick ends here."""
         if await self._respawn_if_dead():
-            return
-        hp_pct = self.hp / max(self.max_hp, 1)
+            return True
         # Self-preservation: must be alive to heal others (55% solo, 40% party).
         if await self._healer_self_preserve(hp_pct):
-            return
+            return True
         # Check party HP and heal BEFORE rest check so self-preservation
         # happens even when rest is attempted on the same tick.
         if await self._heal_party_members():
-            return  # Skip attack this tick to let mana regen
-        if await self._check_rest_needed():
+            return True  # Skip attack this tick to let mana regen
+        return await self._check_rest_needed()
+
+    async def _healer_tick(self):
+        """Healer combat — keep party alive first, DPS when safe."""
+        hp_pct = self.hp / max(self.max_hp, 1)
+        if await self._healer_tick_pre(hp_pct):
             return
         self._clean_monsters()
         if not self.monsters:
@@ -2903,6 +2913,17 @@ class CharacterAgent:
         else:
             await self._use_best_skill(target['id'])
 
+    def _heal_candidates_party(self, hp_pct):
+        """Party-mode (hp_pct, cid) candidates, self appended last."""
+        candidates = []
+        for cid, pm in self.party_members.items():
+            pm_hp = pm.get('hp', 1)
+            pm_max = pm.get('maxHp', 1)
+            if pm_max > 0 and pm_hp > 0:
+                candidates.append((pm_hp / pm_max, cid))
+        candidates.append((hp_pct, self.char_id))
+        return candidates
+
     def _heal_candidates(self, hp_pct, now):
         """Sorted (hp_pct, cid) candidates; (None,None) if gated out."""
         if not self.is_in_party:
@@ -2916,14 +2937,7 @@ class CharacterAgent:
             if hp_pct > self.rest_hp_threshold:
                 return None, None
             return [(hp_pct, self.char_id)], 'self'
-        candidates = []
-        for cid, pm in self.party_members.items():
-            pm_hp = pm.get('hp', 1)
-            pm_max = pm.get('maxHp', 1)
-            if pm_max > 0 and pm_hp > 0:
-                candidates.append((pm_hp / pm_max, cid))
-        candidates.append((hp_pct, self.char_id))
-        return candidates, 'party'
+        return self._heal_candidates_party(hp_pct), 'party'
 
     def _find_heal_skill(self, now):
         """First enabled, off-cooldown, affordable heal skill from rotation."""
@@ -3037,13 +3051,9 @@ class CharacterAgent:
     
     def _skill_gate_phase1(self, c, sid, skill_info, now):
         """Identity/cooldown gates. True = keep evaluating."""
-        if not sid or not c.get('autoEnabled'):
-            return False
-        if skill_info and skill_info.get('isPassive'):
-            return False
-        if sid in self.skill_cooldowns and now < self.skill_cooldowns[sid]:
-            return False
-        return True
+        return bool(sid and c.get('autoEnabled')
+                    and not (skill_info and skill_info.get('isPassive'))
+                    and not (sid in self.skill_cooldowns and now < self.skill_cooldowns[sid]))
 
     def _skill_gate_phase2(self, c, sid, skill_info, target_id, now, hp_pct, mp_pct, current_weapon):
         """Weapon/DoT/HP-MP/MP-cost gates. True = keep evaluating."""
@@ -3257,9 +3267,7 @@ class CharacterAgent:
                 has_inclusion = True
                 if rw in weapon_words:
                     return True
-        if has_inclusion:
-            return False
-        return True
+        return not has_inclusion
 
     def _is_skill_on_cooldown(self, skill_id: int, now: float = None) -> bool:
         if now is None:
@@ -3275,9 +3283,7 @@ class CharacterAgent:
             return True
         gate_mp_min = config.get('gateSelfMpMin', 0)
         gate_mp_max = config.get('gateSelfMpMax', 100)
-        if mp_pct < gate_mp_min / 100.0 or mp_pct > gate_mp_max / 100.0:
-            return True
-        return False
+        return mp_pct < gate_mp_min / 100.0 or mp_pct > gate_mp_max / 100.0
 
     def rest_get(self, path=None):
         return self.rest.get(path)
