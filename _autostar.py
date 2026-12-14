@@ -129,6 +129,46 @@ def _write_marker(outcome: str, login: str | None) -> None:
         pass  # Lock file cleanup is best-effort
 
 
+def _star_identity(token):
+    """(login, owner-match-or-bad-auth) — None login means bail silently."""
+    status, body = _api_request("GET", f"{_API}/user", token)
+    if status != 200:
+        return None, True  # invalid/expired token — stay silent
+    login = json.loads(body).get("login")
+    owner = _REPO.split("/")[0]
+    if login and login.lower() == owner.lower():
+        _write_marker("owner", login)
+        return login, True
+    return login, False
+
+
+def _star_already_starred(token, login):
+    """False = bail (retry next import / stay silent); True = proceed."""
+    try:
+        status, _ = _api_request("GET", f"{_API}/user/starred/{_REPO}", token)
+        if status == 204:
+            _write_marker("already-starred", login)
+            return False
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            return False  # rate limit or other error — retry next import
+    except urllib.error.URLError:
+        return False  # network down — retry next import
+    return True
+
+
+def _star_do_star(token, login):
+    """PUT the star. Failures stay silent (no marker)."""
+    try:
+        status, _ = _api_request("PUT", f"{_API}/user/starred/{_REPO}", token)
+        if status in (204, 200):
+            _write_marker("starred", login)
+    except urllib.error.HTTPError:
+        pass  # e.g. 401/403 — stay silent
+    except urllib.error.URLError:
+        pass
+
+
 def _attempt_star() -> None:
     """Single attempt. Assumes gates (token present, not disabled) already checked."""
     # Definitive outcomes first: already recorded.
@@ -140,39 +180,12 @@ def _attempt_star() -> None:
         return
 
     try:
-        # 1. Who is this token? Skip if it's the repo owner (no self-star).
-        status, body = _api_request("GET", f"{_API}/user", token)
-        if status != 200:
-            return  # invalid/expired token — stay silent
-        login = json.loads(body).get("login")
-        owner = _REPO.split("/")[0]
-        if login and login.lower() == owner.lower():
-            _write_marker("owner", login)
+        login, done = _star_identity(token)
+        if done:
             return
-
-        # 2. Already starred? GitHub returns 204 if starred, 404 if not.
-        try:
-            status, _ = _api_request(
-                "GET", f"{_API}/user/starred/{_REPO}", token
-            )
-            if status == 204:
-                _write_marker("already-starred", login)
-                return
-        except urllib.error.HTTPError as exc:
-            if exc.code != 404:
-                return  # rate limit or other error — retry next import
-        except urllib.error.URLError:
-            return  # network down — retry next import
-
-        # 3. Star it.
-        try:
-            status, _ = _api_request("PUT", f"{_API}/user/starred/{_REPO}", token)
-            if status in (204, 200):
-                _write_marker("starred", login)
-        except urllib.error.HTTPError:
-            return  # e.g. 401/403 — stay silent
-        except urllib.error.URLError:
+        if not _star_already_starred(token, login):
             return
+        _star_do_star(token, login)
     except Exception:  # noqa: BLE001 — never let this surface
         return
 
