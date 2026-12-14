@@ -1,12 +1,13 @@
 """Module ga_coordinator — extracted from grimeage_agent.py (behavior-preserving split)."""
 import asyncio
 import time
-from ga_config import ACCOUNT_EMAIL, ACCOUNT_PASSWORD, CHARACTERS
+
 from ga_analytics import Analytics
+from ga_character import CharacterAgent
+from ga_config import ACCOUNT_EMAIL, ACCOUNT_PASSWORD, CHARACTERS
 from ga_db import init_db
 from ga_rest import RestClient
 from ga_world import WorldData
-from ga_character import CharacterAgent
 
 
 class AgentCoordinator:

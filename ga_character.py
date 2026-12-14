@@ -4,10 +4,12 @@ import json
 import time
 import urllib.error
 import urllib.request
+
 import websockets
+
+from ga_catalog import WEAPON_CATALOG
 from ga_config import BASE, GEAR_SLOTS, JUNK_TYPES, VENDOR_TRASH_KEYWORDS, WS_BASE
 from ga_world import WorldData
-from ga_catalog import WEAPON_CATALOG
 
 # WS message-type / REST path constants (GitRoll duplicated-literal smells).
 MSG_COMBAT_ATTACK = 'combat:attack'
