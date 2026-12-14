@@ -8,8 +8,8 @@ the character's combat rotation.
 
 Run: python3 -m pytest tests/test_character_logic.py -q
 """
-import sys
 import math
+import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))

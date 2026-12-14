@@ -13,8 +13,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ga_analytics import Analytics
-from ga_rest import RestClient
 from ga_gear import get_armor_tree, suggest_gear_upgrade
+from ga_rest import RestClient
 from gr2_state import State
 
 
