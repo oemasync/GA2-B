@@ -1157,6 +1157,53 @@ class CharacterAgent:
             self.heal_targets = list(partners.items()) if partners else []
 
     
+    async def _enable_after_respawn(self):
+        if self.hp <= 0 or self.is_dead:
+            self.analytics.log(f"[{self.name}] Dead at connect — respawning...")
+            self.combat_state = 'DEAD'
+            if self.ws and self.connected:
+                await self.ws_send(MSG_RESPAWN, {})
+                for _ in range(30):
+                    await asyncio.sleep(0.5)
+                    if not self.is_dead and self.hp > 0:
+                        break
+            else:
+                self.analytics.log(f"[{self.name}] WS disconnected — respawn will be handled by reconnect")
+                if not self.connected:
+                    return
+        self.analytics.log(f"[{self.name}] Respawed, zone={self.current_zone_id}, HP={self.hp}/{self.max_hp}")
+        await self._find_and_travel_hunting_zone()
+        if self.current_zone_id == self._hunting_zone_id:
+            self.analytics.log(f"[{self.name}] In hunting zone {self._hunting_zone_id} after respawn")
+            self.combat_state = 'IDLE'
+            hp_pct = self.hp / max(self.max_hp, 1)
+            if hp_pct < self.rest_hp_target:
+                self.analytics.log(f"[{self.name}] Recovering HP ({hp_pct:.0%}) after respawn...")
+                await self._recover_before_combat()
+        else:
+            self.analytics.log(f"[{self.name}] Traveling from zone {self.current_zone_id} to {self._hunting_zone_id}...")
+            self.analytics.log(f"[{self.name}] Traveling to zone {self._hunting_zone_id} — deferring HP recovery until arrival")
+
+    async def _enable_alive_start(self):
+        if self.combat_state != 'TRAVELING':
+            await self._find_and_travel_hunting_zone()
+        if self.combat_state != 'TRAVELING':
+            hp_pct = self.hp / max(self.max_hp, 1)
+            if hp_pct < self.rest_hp_threshold + 0.05:
+                self.analytics.log(f"[{self.name}] HP critically low ({hp_pct:.0%}) — recovering before combat")
+                await self._recover_before_combat()
+
+    async def _enable_preseed(self):
+        if (self._hunting_zone_id is not None
+                and self.current_zone_id == self._hunting_zone_id
+                and not self.monsters
+                and not self.is_dead
+                and self.hp > 0
+                and not self.is_in_party
+                and not self.is_autofarming):
+            self.analytics.log(f"[{self.name}] Pre-seeding monsters before combat loop...")
+            await self._reseed_monsters()
+
     async def enable_combat(self):
         """Enable the manual combat AI loop.
         Stops auto-farm if active (pure manual mode — no hybrid).
@@ -1181,90 +1228,10 @@ class CharacterAgent:
         # after WS upgrade (before _message_loop starts). This handler is a fallback
         # for cases where the WS reconnection already resolved death.
         if self.hp <= 0 or self.is_dead:
-            self.analytics.log(f"[{self.name}] Dead at connect — respawning...")
-            self.combat_state = 'DEAD'
-            # If WS is already closed (dead char connection dropped), skip respawn
-            # and let reconnect watcher handle it — connect() sends respawn immediately
-            # on the new WS connection.
-            if self.ws and self.connected:
-                await self.ws_send(MSG_RESPAWN, {})
-                # Wait for respawn to complete (up to 15s)
-                for _ in range(30):
-                    await asyncio.sleep(0.5)
-                    if not self.is_dead and self.hp > 0:
-                        break
-            else:
-                self.analytics.log(f"[{self.name}] WS disconnected — respawn will be handled by reconnect")
-                # If the WS disconnected during respawn attempt and reconnect resolves
-                # death, skip ahead. Otherwise the reconnect watcher triggers
-                # enable_combat() again once connected.
-                if not self.connected:
-                    return  # Let reconnect watcher handle the full restart
-            # After respawn, characters may be in town OR back in the hunting zone.
-            # Check actual current_zone_id from game_state before trying to travel.
-            self.analytics.log(f"[{self.name}] Respawed, zone={self.current_zone_id}, HP={self.hp}/{self.max_hp}")
-            # Always re-evaluate hunting zone after respawn — old _hunting_zone_id
-            # may be unreachable from the respawn zone (e.g., zone 1 → 44342 is multi-hop).
-            await self._find_and_travel_hunting_zone()
-            # Log arrival status
-            if self.current_zone_id == self._hunting_zone_id:
-                self.analytics.log(f"[{self.name}] In hunting zone {self._hunting_zone_id} after respawn")
-            else:
-                self.analytics.log(f"[{self.name}] Traveling from zone {self.current_zone_id} to {self._hunting_zone_id}...")
-            # Recovery phase: rest/regen to safe HP/MP before engaging combat.
-            # Only attempt recovery if we've actually ARRIVED in the hunting zone.
-            # If the character is still traveling, recovery commands (stop_attack,
-            # auto-farm toggle, combat:rest) are all rejected by the server — the
-            # character stands IDLE for the recovery loop's full 20s while travel
-            # completes, then enters combat at critically low HP.
-            # The combat loop's _check_rest_needed handles low-HP recovery after
-            # arrival, so it's safe to skip the pre-arrival recovery entirely.
-            if self.current_zone_id == self._hunting_zone_id:
-                self.combat_state = 'IDLE'
-                hp_pct = self.hp / max(self.max_hp, 1)
-                if hp_pct < self.rest_hp_target:
-                    self.analytics.log(f"[{self.name}] Recovering HP ({hp_pct:.0%}) after respawn...")
-                    await self._recover_before_combat()
-            else:
-                self.analytics.log(f"[{self.name}] Traveling to zone {self._hunting_zone_id} — deferring HP recovery until arrival")
+            await self._enable_after_respawn()
         else:
-            # Validate hunting zone — ensure we're in a valid hunting_ground zone.
-            # If not (e.g., _hunting_zone_id saved a city zone like Zone 149 Gludios
-            # from game_state), _find_and_travel_hunting_zone() will detect the
-            # current zone isn't a hunting ground and travel to the best available one.
-            # It returns immediately if current zone is already a valid hunting ground.
-            if self.combat_state != 'TRAVELING':
-                await self._find_and_travel_hunting_zone()
-            # Critical-start recovery: if HP is below rest threshold, recover before entering combat
-            # (Prevents low-HP characters from dying immediately on connect)
-            # Use 5% buffer above threshold to catch borderline starts (e.g., 36% HP when threshold is 35%)
-            # ONLY attempt recovery if we're not traveling — recovery commands (stop_attack,
-            # auto-farm toggle, combat:rest) are all rejected by the server while traveling.
-            # The combat loop's _check_rest_needed handles low-HP recovery after arrival.
-            if self.combat_state != 'TRAVELING':
-                hp_pct = self.hp / max(self.max_hp, 1)
-                recovery_threshold = self.rest_hp_threshold + 0.05
-                if hp_pct < recovery_threshold:
-                    self.analytics.log(f"[{self.name}] HP critically low ({hp_pct:.0%}) — recovering before combat")
-                    await self._recover_before_combat()
-
-        # Pre-seed: if we're in a hunting zone with 0 monsters, do an initial
-        # auto-farm toggle to seed monsters before the combat loop starts.
-        # Without this, characters sit IDLE for 60s until the tick-based reseed fires.
-        # No time guard needed — enable_combat() prevents re-entry (line 1217)
-        # and the other conditions (hunting zone match, no monsters) are sufficient.
-        # Note: pre-seed also fires from the combat loop when the character arrives
-        # at the hunting zone after travel (see _combat_tick near line 1720).
-        if (self._hunting_zone_id is not None
-                and self.current_zone_id == self._hunting_zone_id
-                and not self.monsters
-                and not self.is_dead
-                and self.hp > 0
-                and not self.is_in_party
-                and not self.is_autofarming):
-            self.analytics.log(f"[{self.name}] Pre-seeding monsters before combat loop...")
-            await self._reseed_monsters()
-
+            await self._enable_alive_start()
+        await self._enable_preseed()
         self.combat_enabled = True
         if self.combat_state != 'TRAVELING':
             self.combat_state = 'IDLE'
