@@ -5,7 +5,6 @@ ga_analytics, empty track_skill_use, merged armor-upgrade branches with the
 unused param dropped, the ga_gear constant-condition fix, and the async
 sleep fix in gr2-pool-gear (source-level: no time.sleep in async main).
 """
-import asyncio
 import inspect
 import ssl
 import sys

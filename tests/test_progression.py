@@ -36,16 +36,16 @@ class StubRest:
                 return self.responses[key]
         return None
 
-    def get(self, path=None, **kw):
+    def get(self, path=None, **_kw):
         return self._route('GET', path)
 
-    def post(self, path=None, data=None, **kw):
+    def post(self, path=None, _data=None, **_kw):
         return self._route('POST', path)
 
-    def put(self, path=None, data=None, **kw):
+    def put(self, path=None, _data=None, **_kw):
         return self._route('PUT', path)
 
-    def delete(self, path=None, **kw):
+    def delete(self, path=None, **_kw):
         return self._route('DELETE', path)
 
 
