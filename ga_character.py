@@ -346,9 +346,8 @@ class CharacterAgent:
     
     def _send_keepalive(self):
         """No explicit keepalive needed — server doesn't use ping/pong."""
-        pass
-
     
+
     
     def _maybe_record_cast_on_attack(self, payload):
         """Cast-completion proxy on combat:attack (extracted)."""
@@ -511,23 +510,15 @@ class CharacterAgent:
         payload = data.get('payload', {})
         self.last_event_time = time.time()
 
-        if self._handle_player_and_state(msg_type, payload):
-            pass
-        elif self._handle_combat_lifecycle(msg_type, payload):
-            pass
-        elif self._handle_rest_casting(msg_type, payload):
-            pass
-        elif self._handle_casting_events(msg_type, payload):
-            pass
-        elif msg_type == 'combat:waiting':
-            pass  # Server waiting state needs no client-side transition.
-        elif self._handle_monster_spawned(msg_type, payload):
-            pass
-        elif self._handle_respawn_threat(msg_type, payload):
-            pass
-        elif self._handle_travel_target(msg_type, payload):
-            pass
-        elif self._handle_party_whisper(msg_type, payload):
+        if (self._handle_player_and_state(msg_type, payload)
+                or self._handle_combat_lifecycle(msg_type, payload)
+                or self._handle_rest_casting(msg_type, payload)
+                or self._handle_casting_events(msg_type, payload)
+                or msg_type == 'combat:waiting'  # needs no client-side transition
+                or self._handle_monster_spawned(msg_type, payload)
+                or self._handle_respawn_threat(msg_type, payload)
+                or self._handle_travel_target(msg_type, payload)
+                or self._handle_party_whisper(msg_type, payload)):
             pass
 
 
@@ -882,7 +873,6 @@ class CharacterAgent:
             self.analytics.track_healing(self.char_id, amt)
             if amt > 0:
                 self._stdb_push('record_combat_event', [self.char_id, self.name, 'heal', int(amt), payload.get('targetName', '')])
-            return None
 
     
     def _handle_monster_died(self, payload: dict):
@@ -1064,9 +1054,8 @@ class CharacterAgent:
         try:
             self.db.execute('INSERT INTO progression_markers (char_id, timestamp, event_type, detail) VALUES (?, ?, ?, ?)', (self.char_id, time.time(), event_type, detail))
             self.db.commit()
-            return None
         except Exception:
-            return None
+            pass  # Progression marker is best-effort logging
 
 
     
@@ -1829,8 +1818,7 @@ class CharacterAgent:
                 self.is_resting = False
                 self.combat_state = 'IDLE'
             # Update HP baseline — if HP rose during rest, use new peak for damage detection
-            if self.hp > self._hp_at_rest_start:
-                self._hp_at_rest_start = self.hp
+            self._hp_at_rest_start = max(self._hp_at_rest_start, self.hp)
             return True
 
     def _clean_monsters(self):
@@ -3275,7 +3263,7 @@ class CharacterAgent:
                     return True
         return not has_inclusion
 
-    def _is_skill_on_cooldown(self, skill_id: int, now: float = None) -> bool:
+    def _is_skill_on_cooldown(self, skill_id: int, now: float | None = None) -> bool:
         if now is None:
             now = time.time()
         return skill_id in self.skill_cooldowns and now < self.skill_cooldowns[skill_id]

@@ -20,7 +20,7 @@ class WorldData:
     
     def load(self):
         if self._loaded:
-            return None
+            return
         data = self.rest.get('/api/world/map')
         if isinstance(data, dict) and 'connections' in data:
             # Build zone info from zones array (has correct types)
@@ -53,7 +53,6 @@ class WorldData:
                     })
             self.connections = data['connections']
             self._loaded = True
-            return None
 
     
     def find_best_zones(self, level=None, zone_type='hunting_ground', max_results=5):

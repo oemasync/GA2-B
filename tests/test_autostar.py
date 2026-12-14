@@ -151,9 +151,9 @@ class TestAttemptStar:
             calls.append((method, url))
             if method == "GET" and url.endswith("/user"):
                 return 200, json.dumps({"login": "alice"})
-            if method == "GET" and url.endswith(f"/user/starred/omiinaya/GA2-B"):
+            if method == "GET" and url.endswith("/user/starred/omiinaya/GA2-B"):
                 raise urllib_error_404()
-            if method == "PUT" and url.endswith(f"/user/starred/omiinaya/GA2-B"):
+            if method == "PUT" and url.endswith("/user/starred/omiinaya/GA2-B"):
                 return 204, ""
             raise AssertionError(f"unexpected call {method} {url}")
 
@@ -182,7 +182,7 @@ class TestAttemptStar:
         def fake_api(method, url, _token, _timeout=5.0):
             if method == "GET" and url.endswith("/user"):
                 return 200, json.dumps({"login": "alice"})
-            if method == "GET" and url.endswith(f"/user/starred/omiinaya/GA2-B"):
+            if method == "GET" and url.endswith("/user/starred/omiinaya/GA2-B"):
                 return 204, ""
             raise AssertionError(f"unexpected call {method} {url}")
 

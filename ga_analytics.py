@@ -67,7 +67,6 @@ class Analytics:
     def track_loot(self, char_id = None, item_name = None, rarity = None):
         if rarity in ('rare', 'epic', 'legendary'):
             self.log(f'''[{char_id}] Rare loot: {item_name} ({rarity})''')
-            return None
 
     
     def track_level_up(self, char_id=None, new_level=None):
@@ -135,7 +134,7 @@ class Analytics:
             if c['kills_by_monster']:
                 top = c['kills_by_monster'].most_common(3)
                 lines.append(f'''  Top kills: {', '.join(f'{n}({k})' for n, k in top)}''')
-            if cid in self.skill_usage and self.skill_usage[cid]:
+            if self.skill_usage.get(cid):
                 top_skills = self.skill_usage[cid].most_common(3)
                 lines.append('  Skills: ' + ', '.join(f'{n}({k})' for n, k in top_skills))
             # Accumulate grand totals

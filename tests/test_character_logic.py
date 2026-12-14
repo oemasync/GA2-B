@@ -25,19 +25,15 @@ class _StubRest:
 
     def get(self, path=None, **_kw):
         self.calls.append(('get', path))
-        return None
 
     def post(self, path=None, _data=None, **_kw):
         self.calls.append(('post', path))
-        return None
 
     def put(self, path=None, _data=None, **_kw):
         self.calls.append(('put', path))
-        return None
 
     def delete(self, path=None, **_kw):
         self.calls.append(('delete', path))
-        return None
 
 
 class _StubAnalytics:
