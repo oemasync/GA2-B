@@ -814,81 +814,84 @@ async def _zone_progression(state, chars):
     await _execute_zone_travel(state, travels)
 
 
+def _quest_advance_if_in_zone(state, cid, qid, qname, target_zones, zid):
+    if not (target_zones and zid in target_zones and 'party' not in qname.lower()):
+        return
+    state.log("     🎯 In target zone! Advancing quest...")
+    try:
+        adv = api_post(f'/api/quests/{qid}/advance', {"characterId": cid}, state.token)
+        state.log(f"     → {json.dumps(adv)[:200]}")
+        if adv.get('status') == 'ok' or adv.get('completed'):
+            comp = api_post(f'/api/quests/{qid}/complete', {"characterId": cid}, state.token)
+            state.log(f"     → Complete: {json.dumps(comp)[:200]}")
+            if comp.get('status') == 'ok':
+                claim = api_post(f'/api/quests/{qid}/claim', {"characterId": cid}, state.token)
+                state.log(f"     → Reward: {json.dumps(claim)[:200]}")
+    except urllib.request.HTTPError as e:
+        body = e.read().decode()[:100]
+        state.log(f"     → {e.code}: {body}")
+
+
+def _quest_report_active(state, c, active):
+    cid = c['id']
+    name = c['name']
+    zid = c['currentZoneId']
+    if active:
+        for entry in active:
+            qd = entry.get('quest', entry)
+            si = entry.get('stageInfo', {})
+            qname = qd.get('name', '?')
+            qid = qd.get('id')
+            stage = si.get('label', 'Unknown stage')
+            target_zones = si.get('targetZoneIds', [])
+            tz_names = [state.get_zone_name(z) for z in target_zones]
+            state.log(f"  📋 {name}: «{qname}» — {stage}")
+            if tz_names:
+                state.log(f"       Zone: {', '.join(tz_names)}")
+            _quest_advance_if_in_zone(state, cid, qid, qname, target_zones, zid)
+    else:
+        state.log(f"  {name}: no active quests")
+
+
+def _quest_auto_accept(state, c, available):
+    cid = c['id']
+    name = c['name']
+    newly_accepted = False
+    for quest in available:
+        # completionState: 1=not started/available, 2=completed/ignored
+        if quest.get('completionState') == 1 and not quest.get('ignored', True):
+            qid = quest['id']
+            qname = quest['name']
+            try:
+                result = api_post(f'/api/quests/{qid}/accept', {"characterId": cid}, state.token)
+                if result.get('status') == 'accepted':
+                    state.log(f"  ✅ {name}: Accepted quest «{qname}»")
+                    newly_accepted = True
+            except Exception as e:
+                state.log(f"  ⚠️ {name}: Failed to accept «{qname}»: {e}")
+    return newly_accepted
+
+
 def _quest_status(state, chars):
-    # 4. QUEST STATUS
-    # ─────────────────────────────────────────────────
     state.log("")
     state.log("═" * 50)
     state.log("QUESTS")
     state.log("─" * 50)
-
     for c in chars:
         cid = c['id']
         name = c['name']
-        lv = c['level']
-        zid = c['currentZoneId']
         try:
             active = api_get(f'/api/quests/active?characterId={cid}', state.token)
             available = api_get(f'/api/quests/available?characterId={cid}', state.token)
         except Exception:
             state.log(f"  {name}: quest API error")
             continue
-
-        # Report active quests
-        if active:
-            for entry in active:
-                qd = entry.get('quest', entry)
-                pg = entry.get('progress', {})
-                si = entry.get('stageInfo', {})
-                qname = qd.get('name', '?')
-                qid = qd.get('id')
-                stage = si.get('label', 'Unknown stage')
-                target_zones = si.get('targetZoneIds', [])
-                tz_names = [state.get_zone_name(z) for z in target_zones]
-                state.log(f"  📋 {name}: «{qname}» — {stage}")
-                if tz_names:
-                    state.log(f"       Zone: {', '.join(tz_names)}")
-
-                # Auto-advance quest if in target zone
-                if target_zones and zid in target_zones and 'party' not in qname.lower():
-                    state.log("     🎯 In target zone! Advancing quest...")
-                    try:
-                        adv = api_post(f'/api/quests/{qid}/advance', {"characterId": cid}, state.token)
-                        state.log(f"     → {json.dumps(adv)[:200]}")
-                        if adv.get('status') == 'ok' or adv.get('completed'):
-                            # Try to complete
-                            comp = api_post(f'/api/quests/{qid}/complete', {"characterId": cid}, state.token)
-                            state.log(f"     → Complete: {json.dumps(comp)[:200]}")
-                            if comp.get('status') == 'ok':
-                                claim = api_post(f'/api/quests/{qid}/claim', {"characterId": cid}, state.token)
-                                state.log(f"     → Reward: {json.dumps(claim)[:200]}")
-                    except urllib.request.HTTPError as e:
-                        body = e.read().decode()[:100]
-                        state.log(f"     → {e.code}: {body}")
-        else:
-            state.log(f"  {name}: no active quests")
-
-        # Auto-accept available quests
-        newly_accepted = False
-        for quest in available:
-            # completionState: 1=not started/available, 2=completed/ignored
-            if quest.get('completionState') == 1 and not quest.get('ignored', True):
-                qid = quest['id']
-                qname = quest['name']
-                try:
-                    result = api_post(f'/api/quests/{qid}/accept', {"characterId": cid}, state.token)
-                    if result.get('status') == 'accepted':
-                        state.log(f"  ✅ {name}: Accepted quest «{qname}»")
-                        newly_accepted = True
-                except Exception as e:
-                    state.log(f"  ⚠️ {name}: Failed to accept «{qname}»: {e}")
-
+        _quest_report_active(state, c, active)
+        newly_accepted = _quest_auto_accept(state, c, available)
         if not newly_accepted and not active:
             av_names = [q['name'] for q in available if not q.get('ignored', True)]
             if av_names:
                 state.log(f"     Available: {', '.join(av_names)}")
-
-    # ─────────────────────────────────────────────────
 
 
 def _party_quest(state, chars):
