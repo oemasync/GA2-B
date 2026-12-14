@@ -223,31 +223,14 @@ class AgentCoordinator:
             agent.is_in_party = False
             agent.party_members = {}
 
-    async def _coord_reseed(self):
-        '''Disband party → travel to common zone → seed monsters → re-form party → re-enable combat.'''
-        if not self.chars:
-            return
-
-        sorted_ids = sorted(self.chars.keys())
-        await self._disband_party(sorted_ids)
-
-        # 3. Travel all chars to the SAME hunting zone (never a city).
-        #    Old code picked the first char's _hunting_zone_id or current zone
-        #    — usually zone 149 (Gludios city) at startup — then seeded in the
-        #    city (0 monsters) and re-enabled combat, letting each agent's own
-        #    zone finder scatter to different hunting grounds (no party, no
-        #    shared gold, reseed ping-pong back to the city). Pick a real
-        #    hunting_ground that every connected char can reach and that
-        #    covers the lowest level in the party.
+    def _pick_party_zone(self, sorted_ids):
+        """Common hunting-zone choice for _coord_reseed (extracted)."""
         min_level = None
         for cid in sorted_ids:
             agent = self.chars[cid]
             if agent.connected and agent.level:
-                if min_level is None or agent.level < min_level:
-                    min_level = agent.level
+                min_level = agent.level if min_level is None else min(agent.level, min_level)
         target_zone = None
-        # Preferred: a char's existing hunting zone that is a valid hunting
-        # ground covering the whole party (lowest level included).
         for cid in sorted_ids:
             agent = self.chars[cid]
             if not agent.connected:
@@ -261,7 +244,6 @@ class AgentCoordinator:
                 break
         if not target_zone:
             target_zone = self._pick_common_hunting_zone(sorted_ids, min_level)
-        # Last resort: any non-city zone a connected char is in.
         if not target_zone:
             for cid in sorted_ids:
                 agent = self.chars[cid]
@@ -275,100 +257,87 @@ class AgentCoordinator:
         else:
             zi = self.world.zones.get(target_zone)
             self.analytics.log(f'📍 Party hunting zone: {target_zone} ({zi.name if zi else "?"})')
-        # Pin every agent to the common zone so enable_combat's zone finder
-        # doesn't scatter them to individual choices after re-enable.
         if target_zone:
             for cid in sorted_ids:
                 agent = self.chars[cid]
                 if agent.connected:
                     agent._hunting_zone_id = target_zone
+        return target_zone
 
-        if target_zone:
-            self._party_zone_id = target_zone  # _travel_stragglers keeps the party together on the main tick
-            self.analytics.log(f'📍 Traveling all chars to zone {target_zone}...')
-            # Round-up passes: chars mid-reconnect get skipped on the first
-            # pass (the old code traveled once and gave up — stragglers sat in
-            # the city forever, so no party could ever form). Re-travel every
-            # connected char until all are in the party zone.
-            for _pass in range(4):
-                stragglers = []
-                for cid in sorted_ids:
-                    agent = self.chars[cid]
-                    if agent.connected and agent.current_zone_id != target_zone:
-                        stragglers.append(agent)
-                if not stragglers:
-                    break
-                for agent in stragglers:
-                    await self._travel_agent_to(agent, target_zone)
-                await asyncio.sleep(8)
-            # 3b. Bounded wait for every connected char to reach the party
-            #     zone. Party invites require same zone, and enable_combat on a
-            #     char that isn't there yet lets its own zone finder scatter it
-            #     elsewhere (the old flow enabled combat immediately, so the
-            #     party never formed and the tank died without heals).
-            waited = 0
-            while waited < 150:
-                missing = [self.chars[cid] for cid in sorted_ids
-                           if self.chars[cid].connected
-                           and self.chars[cid].current_zone_id != target_zone]
-                if not missing:
-                    break
-                for agent in missing:
-                    await self._travel_agent_to(agent, target_zone)
-                await asyncio.sleep(15)
-                waited += 15
+    async def _converge_on_zone(self, sorted_ids, target_zone):
+        """Round-up + bounded-wait travel convergence (extracted)."""
+        self._party_zone_id = target_zone
+        self.analytics.log(f'📍 Traveling all chars to zone {target_zone}...')
+        for _pass in range(4):
+            stragglers = [self.chars[cid] for cid in sorted_ids
+                          if self.chars[cid].connected and self.chars[cid].current_zone_id != target_zone]
+            if not stragglers:
+                break
+            for agent in stragglers:
+                await self._travel_agent_to(agent, target_zone)
+            await asyncio.sleep(8)
+        waited = 0
+        while waited < 150:
+            missing = [self.chars[cid] for cid in sorted_ids
+                       if self.chars[cid].connected and self.chars[cid].current_zone_id != target_zone]
+            if not missing:
+                break
+            for agent in missing:
+                await self._travel_agent_to(agent, target_zone)
+            await asyncio.sleep(15)
+            waited += 15
 
-        # 4. Pick seed char that's ALREADY in the target zone
+    async def _seed_party_zone(self, sorted_ids, target_zone):
+        """Auto-farm seed toggle on a char already in the party zone."""
         seed_char = None
         for cid in sorted_ids:
             c = self.chars[cid]
             if c.connected and c.current_zone_id == target_zone:
                 seed_char = c
                 break
-        # Fallback to first connected char
         if not seed_char and sorted_ids:
             seed_char = self.chars[sorted_ids[0]]
+        if not (seed_char and seed_char.connected):
+            return
+        seed_zi = self.world.zones.get(seed_char.current_zone_id) if self.world.zones else None
+        if seed_zi and seed_zi.zone_type == 'city':
+            self.analytics.log(f'  ⚠️ {seed_char.name} still in city {seed_char.current_zone_id} — skipping seed (no monsters spawn in cities)')
+            return
+        self.analytics.log(f'🌱 Seeding monsters on {seed_char.name} (zone {seed_char.current_zone_id})...')
+        await seed_char.start_autofarm()
+        await asyncio.sleep(0.5)
+        if seed_char.is_autofarming:
+            seed_char.monster_spawned.clear()
+            try:
+                await asyncio.wait_for(seed_char.monster_spawned.wait(), timeout=25)
+                self.analytics.log(f'  ✅ {seed_char.name}: {len(seed_char.monsters)} monsters appeared')
+            except asyncio.TimeoutError:
+                self.analytics.log(f'  ⚠️ {seed_char.name}: no monsters after 25s')
+            await seed_char.stop_autofarm()
+            seed_char.is_autofarming = False
+            self.analytics.log(f'  📊 Seeded {len(seed_char.monsters)} monsters on {seed_char.name}')
+        else:
+            self.analytics.log(f'  ⚠️ Auto-farm rejected on {seed_char.name}')
 
-        if seed_char and seed_char.connected:
-            # Defensive: never seed in a city — the server spawns no monsters
-            # there, so a city seed always fails and wastes the 25s window.
-            seed_zi = self.world.zones.get(seed_char.current_zone_id) if self.world.zones else None
-            if seed_zi and seed_zi.zone_type == 'city':
-                self.analytics.log(f'  ⚠️ {seed_char.name} still in city {seed_char.current_zone_id} — skipping seed (no monsters spawn in cities)')
-            else:
-                self.analytics.log(f'🌱 Seeding monsters on {seed_char.name} (zone {seed_char.current_zone_id})...')
-                await seed_char.start_autofarm()
-                await asyncio.sleep(0.5)
-                if seed_char.is_autofarming:
-                    # Await monster_spawned event — no polling
-                    seed_char.monster_spawned.clear()
-                    try:
-                        await asyncio.wait_for(seed_char.monster_spawned.wait(), timeout=25)
-                        self.analytics.log(f'  ✅ {seed_char.name}: {len(seed_char.monsters)} monsters appeared')
-                    except asyncio.TimeoutError:
-                        self.analytics.log(f'  ⚠️ {seed_char.name}: no monsters after 25s')
-                    await seed_char.stop_autofarm()
-                    seed_char.is_autofarming = False
-                    self.analytics.log(f'  📊 Seeded {len(seed_char.monsters)} monsters on {seed_char.name}')
-                else:
-                    self.analytics.log(f'  ⚠️ Auto-farm rejected on {seed_char.name}')
-
+    async def _coord_reseed(self):
+        '''Disband party -> travel to common zone -> seed -> re-form -> combat.'''
+        if not self.chars:
+            return
+        sorted_ids = sorted(self.chars.keys())
+        await self._disband_party(sorted_ids)
+        target_zone = self._pick_party_zone(sorted_ids)
+        if target_zone:
+            await self._converge_on_zone(sorted_ids, target_zone)
+        await self._seed_party_zone(sorted_ids, target_zone)
         self._last_seed_time = time.time()
-
-        # 5. Brief wait for zone spawns to propagate
         await asyncio.sleep(2)
-
-        # 6. Re-form party (chars must be in same zone)
         await self._ensure_party()
         await asyncio.sleep(2)
-
-        # 7. Re-enable combat on all chars
         for cid, agent in self.chars.items():
             if agent.connected and not agent.combat_enabled:
                 await agent.enable_combat()
         self.analytics.log('✅ Coordinated reseed complete')
 
-    
     def _score_zone(self, zid, sorted_ids):
         """Reach/direct-hop score for one candidate zone."""
         reach = 0
