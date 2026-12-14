@@ -152,7 +152,6 @@ async def main():
         mp = c.get('mp', 0)
         mmp = c.get('maxMp', 1)
         gold = c.get('gold', 0)
-        xp = c.get('xp', 0)
         zid = c['currentZoneId']
         zn = state.get_zone_name(zid)
         af = c.get('isAutoFarming', False)
@@ -220,7 +219,12 @@ async def main():
         elif 'leather' in body_name.lower():
             c['_armor_set'] = 'Leather'
         else:
-            c['_armor_set'] = body_name.split(' ')[0] if body_name else 'Mixed'
+            # Extracted from a nested conditional expression (GitRoll MAJOR):
+            # the fallback first-word-or-'Mixed' logic as its own statement.
+            if body_name:
+                c['_armor_set'] = body_name.split(' ')[0]
+            else:
+                c['_armor_set'] = 'Mixed'
 
         # Status line
         status_icon = '☠️' if dead else ('⚙️' if af else '🛑')
@@ -246,10 +250,8 @@ async def main():
         ring2 = equipped_slots.get('ring2', {})
         amulet = equipped_slots.get('amulet', {})
         if ring1:
-            rs = json.loads(ring1.get('statsJson', '{}')) if ring1.get('statsJson') else {}
             acc_parts.append(f"💍{ring1.get('itemName','?')}")
         if ring2:
-            rs2 = json.loads(ring2.get('statsJson', '{}')) if ring2.get('statsJson') else {}
             acc_parts.append(f"💍{ring2.get('itemName','?')}")
         if amulet:
             acc_parts.append(f"📿{amulet.get('itemName','?')}")
@@ -360,7 +362,7 @@ async def main():
                         status = f"💰 {pct:.0f}% ({short:,}g more needed)"
                     state.log(f"  💡 Next upgrade: {next_wpn['name']} (M.Atk {next_wpn['matk']}, {next_wpn['price']:,}g) — {status}")
             else:
-                state.log(f"  ✅ Best-in-slot weapon for current level")
+                state.log("  ✅ Best-in-slot weapon for current level")
 
         elif cls == 'fighter':
             upgrades = state.find_weapon_upgrade(cls, 0, current_patk, lv)
@@ -375,7 +377,7 @@ async def main():
                         status = f"💰 {pct:.0f}% ({short:,}g more needed)"
                     state.log(f"  💡 Next upgrade: {next_wpn['name']} (P.Atk {next_wpn['patk']}, {next_wpn['price']:,}g) — {status}")
             else:
-                state.log(f"  ✅ Best-in-slot weapon for current level")
+                state.log("  ✅ Best-in-slot weapon for current level")
 
         # ──────────────────────────────────
         # ACCESSORY AUTO-EQUIP
@@ -429,7 +431,7 @@ async def main():
             bonus = "+3 M.Atk" if cls == 'wizard' else "+3 P.Atk"
             state.log(f"  💡 Silver Ring ({bonus}, ~19K) — open ring slot")
         if not amulet_filled:
-            state.log(f"  💡 Silver Amulet (+3 M.Def/P.Def, ~18K) — open amulet slot")
+            state.log("  💡 Silver Amulet (+3 M.Def/P.Def, ~18K) — open amulet slot")
 
         # ──────────────────────────────────
         # ARMOR PROGRESSION SUGGESTIONS
@@ -472,10 +474,10 @@ async def main():
     if in_city:
         city_names = [f"{c['name']} ({state.get_zone_name(c['currentZoneId'])})" for c in in_city]
         state.log(f"  🏛️ Warehouse available: {', '.join(city_names)} can deposit/withdraw")
-        state.log(f"     Pool gold from all chars to buy gear for anyone")
+        state.log("     Pool gold from all chars to buy gear for anyone")
     else:
-        state.log(f"  🏛️ No characters in city — warehouse inaccessible")
-        state.log(f"     Travel to a city to pool gold via warehouse")
+        state.log("  🏛️ No characters in city — warehouse inaccessible")
+        state.log("     Travel to a city to pool gold via warehouse")
 
     state.log(f"  💰 Total across chars: {state.total_gold:,}g")
     for c in chars:
@@ -638,7 +640,7 @@ async def main():
 
     if ah_deals:
         ah_deals.sort(key=lambda x: -x['savings'])
-        state.log(f"  🏷️  Deals found (cheaper than NPC shop):")
+        state.log("  🏷️  Deals found (cheaper than NPC shop):")
         for d in ah_deals[:5]:
             state.log(f"     {d['name']} — {d['price']:,}g ({d['pct']}% off NPC, save {d['savings']:,}g) — {d['seller']}")
             # Auto-buy if >30% off NPC and we need it (check which chars could use it)
@@ -673,7 +675,7 @@ async def main():
                                 state.log(f"       → FAILED: {e.code} {e.read().decode()[:100]}")
                             break  # Buy 1 per cycle
     else:
-        state.log(f"  No tracked items on AH cheaper than NPC shop")
+        state.log("  No tracked items on AH cheaper than NPC shop")
 
     # Collect pickups for all characters
     state.log("  ─")
@@ -774,7 +776,6 @@ async def main():
         cls = c.get('class', '?')
         cname = c['name']
         cgold = c.get('gold', 0)
-        c_mats = c.get('_mats', {})
         all_c_mats = dict(all_mats)  # account-wide for warehouse-enabled crafting
 
         for recipe in GEAR_RECIPES.get(cls, []):
@@ -793,7 +794,6 @@ async def main():
                 if avail < mat_qty:
                     missing.append(f"{mat_name} {avail}/{mat_qty}")
 
-            gold_status = "💰" if cgold >= rcost else "❌"
             if not missing and cgold >= rcost:
                 state.log(f"  ✅ {cname}: «{rname}» ({stat_info}) — {rcost:,}g — ALL MATS READY, craft when in city!")
             elif not missing:
@@ -919,13 +919,13 @@ async def main():
                 if result is True:
                     print(f"     ✅ Arrived at {next_name}")
                 elif isinstance(result, str) and "timed out" in result:
-                    print(f"     ⚠️ Travel timed out, retry next cycle")
+                    print("     ⚠️ Travel timed out, retry next cycle")
                 elif isinstance(result, str):
                     print(f"     ⚠️ {result}")
                 elif result is False:
-                    print(f"     ⚠️ Travel failed (unknown), retry next cycle")
+                    print("     ⚠️ Travel failed (unknown), retry next cycle")
             else:
-                print(f"     ⚠️ websockets not installed")
+                print("     ⚠️ websockets not installed")
             sys.stdout.flush()
 
         if len(travels) > 1:
@@ -962,7 +962,6 @@ async def main():
                 si = entry.get('stageInfo', {})
                 qname = qd.get('name', '?')
                 qid = qd.get('id')
-                qstate = pg.get('state', 0)
                 stage = si.get('label', 'Unknown stage')
                 target_zones = si.get('targetZoneIds', [])
                 tz_names = [state.get_zone_name(z) for z in target_zones]
@@ -972,7 +971,7 @@ async def main():
 
                 # Auto-advance quest if in target zone
                 if target_zones and zid in target_zones and 'party' not in qname.lower():
-                    state.log(f"     🎯 In target zone! Advancing quest...")
+                    state.log("     🎯 In target zone! Advancing quest...")
                     try:
                         adv = api_post(f'/api/quests/{qid}/advance', {"characterId": cid}, state.token)
                         state.log(f"     → {json.dumps(adv)[:200]}")
@@ -1043,7 +1042,7 @@ async def main():
         state.log(f"  🎯 Party quest active for {len(chars)} chars: «{party_quest_name}»")
         state.log(f"     Stage: {party_quest_stage}")
     else:
-        state.log(f"  No party quests active (all solo farming)")
+        state.log("  No party quests active (all solo farming)")
 
     # ══════════════════════════════════════════════
     # 5b. SKILL ROTATION MANAGEMENT
@@ -1167,10 +1166,10 @@ async def main():
     state.log("═" * 50)
     state.log("BOSSES & RAIDS")
     state.log("─" * 50)
-    state.log(f"  No boss tracking active (all chars below Lv20 raid thresholds)")
-    state.log(f"  Key targets at Lv20+: Old Pirate → Arcane Staff (55 M.Atk, 0.25%)")
-    state.log(f"  Vaeldris the Ruinbound → Mithril Stiletto (54 P.Atk, 12%)")
-    state.log(f"  Need to form a party manually for raid bosses (auto-farm breaks in party)")
+    state.log("  No boss tracking active (all chars below Lv20 raid thresholds)")
+    state.log("  Key targets at Lv20+: Old Pirate → Arcane Staff (55 M.Atk, 0.25%)")
+    state.log("  Vaeldris the Ruinbound → Mithril Stiletto (54 P.Atk, 12%)")
+    state.log("  Need to form a party manually for raid bosses (auto-farm breaks in party)")
 
     # ══════════════════════════════════════════════
     # 7. ASCENDANCY CHECK (Lv20+)
@@ -1253,7 +1252,7 @@ async def main():
                             # Try to sell to NPC
                             try:
                                 slot = item.get('equippedSlot', 'bag')
-                                result = api_post(f'/api/shop/8/sell',
+                                result = api_post('/api/shop/8/sell',
                                     {"characterId": cid, "inventorySlot": slot, "quantity": qty - 1},
                                     state.token)
                                 state.log(f"       Sold {qty-1}× to NPC: {json.dumps(result)[:100]}")

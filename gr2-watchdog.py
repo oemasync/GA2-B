@@ -42,14 +42,13 @@ def main():
     r = RestClient(ACCOUNT_EMAIL, ACCOUNT_PASSWORD)
     r.login()
     if not getattr(r, 'token', None):
-        print(f'[FAIL] Login failed')
+        print('[FAIL] Login failed')
         sys.exit(1)
     chars = r.get('/api/characters')
     if not isinstance(chars, list):
         print(f'[FAIL] Characters fetch failed: {chars}')
         sys.exit(1)
     per_char = []
-    farming_count = 0
     for c in chars:
         cid = c.get('id')
         name = c.get('name')
@@ -60,8 +59,6 @@ def main():
         hp = c.get('hp') or 0
         max_hp = c.get('maxHp') or 1
         target = CHAR_ZONE.get(cid)
-        if farming:
-            farming_count += 1
         per_char.append({'id': cid, 'name': name, 'lv': lv, 'zone': zone,
                          'target': target, 'state': state, 'farming': farming,
                          'hp': hp, 'max_hp': max_hp})

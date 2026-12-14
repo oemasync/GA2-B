@@ -1,4 +1,13 @@
 """gr2_data — zone progression tiers, weapon/armor/accessory trees, recipes."""
+SOURCE_SHOP_DROPS = "shop/drops"
+SOURCE_CRAFT_SYLVARA = "craft/ Sylvara"
+MAT_MITHRIL_ALLOY = "Mithril Alloy"
+MAT_MAGICAL_SHARD = "Magical Shard"
+MAT_MAGICAL_DUST = "Magical Dust"
+MAT_ENCHANTED_CRYSTAL = "Enchanted Crystal"
+MAT_DARK_CRYSTAL = "Dark Crystal"
+MAT_MAGIC_CRYSTAL = "Magic Crystal"
+
 PROGRESSION = [
     (5, 10,  [44318, 44213, 44221]),
     (10, 15, [44388, 44293, 44372]),
@@ -45,20 +54,20 @@ WEAPON_TREE = {
 ARMOR_TREE = {
     "wizard": [
         {"name": "Apprentice Set",     "mdef": 6,  "pdef": 5,  "price": 0,     "source": "starter",      "min_lv": 0},
-        {"name": "Silk Set",           "mdef": 16, "pdef": 23, "price": 120000,"source": "shop/drops",    "min_lv": 5},
+        {"name": "Silk Set",           "mdef": 16, "pdef": 23, "price": 120000,"source": SOURCE_SHOP_DROPS,    "min_lv": 5},
         {"name": "Mithril Robe Set",   "mdef": 31, "pdef": 36, "price": 150000,"source": "craft/raids",  "min_lv": 20, "bonus": "+300 MP, +1 INT, +10% M.Atk"},
-        {"name": "Karmian Set",        "mdef": 45, "pdef": 50, "price": 3000000,"source": "craft/ Sylvara","min_lv": 40, "bonus": "+600 MP, +2 INT, +10% M.Def"},
-        {"name": "Demon Set",          "mdef": 45, "pdef": 50, "price": 3000000,"source": "craft/ Sylvara","min_lv": 40, "bonus": "+15% M.Atk, +3 INT, +2 WIT"},
+        {"name": "Karmian Set",        "mdef": 45, "pdef": 50, "price": 3000000,"source": SOURCE_CRAFT_SYLVARA,"min_lv": 40, "bonus": "+600 MP, +2 INT, +10% M.Def"},
+        {"name": "Demon Set",          "mdef": 45, "pdef": 50, "price": 3000000,"source": SOURCE_CRAFT_SYLVARA,"min_lv": 40, "bonus": "+15% M.Atk, +3 INT, +2 WIT"},
     ],
     "fighter": [
         {"name": "Leather Set",        "pdef": 8,  "mdef": 6,  "price": 0,     "source": "starter",      "min_lv": 0},
-        {"name": "Hardened Set",       "pdef": 31, "mdef": 16, "price": 120000,"source": "shop/drops",    "min_lv": 5},
+        {"name": "Hardened Set",       "pdef": 31, "mdef": 16, "price": 120000,"source": SOURCE_SHOP_DROPS,    "min_lv": 5},
         {"name": "Manticore Set",      "pdef": 49, "mdef": 31, "price": 150000,"source": "craft/raids",  "min_lv": 20, "bonus": "+200 MP, +1 DEX, +5% Eva, +5% Atk.Spd"},
-        {"name": "Plated Leather Set", "pdef": 67, "mdef": 45, "price": 3000000,"source": "craft/ Sylvara","min_lv": 40, "bonus": "+300 HP, +2 STR, +10% P.Atk, +5% P.Def"},
-        {"name": "Theca Set",          "pdef": 67, "mdef": 45, "price": 3000000,"source": "craft/ Sylvara","min_lv": 40, "bonus": "+400 MP, +2 DEX, +10% Eva, +10% Atk.Spd"},
+        {"name": "Plated Leather Set", "pdef": 67, "mdef": 45, "price": 3000000,"source": SOURCE_CRAFT_SYLVARA,"min_lv": 40, "bonus": "+300 HP, +2 STR, +10% P.Atk, +5% P.Def"},
+        {"name": "Theca Set",          "pdef": 67, "mdef": 45, "price": 3000000,"source": SOURCE_CRAFT_SYLVARA,"min_lv": 40, "bonus": "+400 MP, +2 DEX, +10% Eva, +10% Atk.Spd"},
     ],
     "tank": [
-        {"name": "Steel Set",          "pdef": 37, "mdef": 16, "price": 120000,"source": "shop/drops",    "min_lv": 5},
+        {"name": "Steel Set",          "pdef": 37, "mdef": 16, "price": 120000,"source": SOURCE_SHOP_DROPS,    "min_lv": 5},
         {"name": "Brigandine Set",     "pdef": 67, "mdef": 31, "price": 460000,"source": "craft",         "min_lv": 20},
         {"name": "Chain Mail Set",     "pdef": 95, "mdef": 45, "price": 9200000,"source": "craft",        "min_lv": 40},
         {"name": "Composite Set",      "pdef": 95, "mdef": 45, "price": 9200000,"source": "craft",        "min_lv": 40},
@@ -90,26 +99,26 @@ ACCESSORY_TREE = [
 # Crafting recipes for material upgrades
 MATERIAL_RECIPES = [
     {"name": "Reinforced Bone",    "recipeId": 7,    "cost": 500,   "input": "Bone Fragment",  "input_qty": 10},
-    {"name": "Mithril Alloy",      "recipeId": 6,    "cost": 1000,  "input": "Iron Ore",       "input_qty": 10},
+    {"name": MAT_MITHRIL_ALLOY,      "recipeId": 6,    "cost": 1000,  "input": "Iron Ore",       "input_qty": 10},
     {"name": "Hardened Stem",      "recipeId": 9180, "cost": 1000,  "input": "Stem",           "input_qty": 10},
     {"name": "Leather",            "recipeId": 4,    "cost": 1500,  "input": "Animal Skin",    "input_qty": 15},
-    {"name": "Magical Dust",       "recipeId": 5,    "cost": 20000, "input": "Magical Shard",  "input_qty": 2},
-    {"name": "Enchanted Crystal",  "recipeId": 3,    "cost": 15000, "input": "Dark Crystal",   "input_qty": 2},
+    {"name": MAT_MAGICAL_DUST,       "recipeId": 5,    "cost": 20000, "input": MAT_MAGICAL_SHARD,  "input_qty": 2},
+    {"name": MAT_ENCHANTED_CRYSTAL,  "recipeId": 3,    "cost": 15000, "input": MAT_DARK_CRYSTAL,   "input_qty": 2},
 ]
 
 # Gear recipes worth tracking at low-mid levels
 GEAR_RECIPES = {
     "wizard": [
         {"name": "Crystal-Woven Staff", "recipeId": 16, "cost": 250000, "matk": 80,
-         "mats": {"Enchanted Crystal": 2, "Magical Dust": 6, "Mithril Alloy": 5, "Magic Crystal": 250}},
+         "mats": {MAT_ENCHANTED_CRYSTAL: 2, MAT_MAGICAL_DUST: 6, MAT_MITHRIL_ALLOY: 5, MAT_MAGIC_CRYSTAL: 250}},
         {"name": "Mithril Robe", "recipeId": 1376, "cost": 150000, "desc": "+10% M.Atk, +300 MP, +1 INT",
-         "mats": {"Dark Crystal": 4, "Mithril Alloy": 5, "Magical Dust": 8, "Magic Crystal": 200}},
+         "mats": {MAT_DARK_CRYSTAL: 4, MAT_MITHRIL_ALLOY: 5, MAT_MAGICAL_DUST: 8, MAT_MAGIC_CRYSTAL: 200}},
     ],
     "fighter": [
         {"name": "Mithril Stiletto", "recipeId": 26, "cost": 250000, "patk": 54,
-         "mats": {"Enchanted Crystal": 1, "Leather": 2, "Magical Dust": 5, "Mithril Alloy": 6, "Magic Crystal": 250}},
+         "mats": {MAT_ENCHANTED_CRYSTAL: 1, "Leather": 2, MAT_MAGICAL_DUST: 5, MAT_MITHRIL_ALLOY: 6, MAT_MAGIC_CRYSTAL: 250}},
         {"name": "Manticore Tunic", "recipeId": 1367, "cost": 150000, "desc": "+200 MP, +1 DEX, +5% Evasion, +5% Atk.Spd",
-         "mats": {"Enchanted Crystal": 2, "Leather": 8, "Magical Shard": 6, "Magic Crystal": 200}},
+         "mats": {MAT_ENCHANTED_CRYSTAL: 2, "Leather": 8, MAT_MAGICAL_SHARD: 6, MAT_MAGIC_CRYSTAL: 200}},
     ],
 }
 
@@ -128,9 +137,9 @@ ASCEND_PREF = {
 # Tracked material names for inventory scanning
 MATERIAL_NAMES = [
     "Animal Skin", "Bone Fragment", "Iron Ore", "Stem",
-    "Magical Shard", "Dark Crystal", "Magic Crystal",
-    "Reinforced Bone", "Mithril Alloy", "Hardened Stem", "Leather",
-    "Magical Dust", "Enchanted Crystal", "Stone of Purity",
+    MAT_MAGICAL_SHARD, MAT_DARK_CRYSTAL, MAT_MAGIC_CRYSTAL,
+    "Reinforced Bone", MAT_MITHRIL_ALLOY, "Hardened Stem", "Leather",
+    MAT_MAGICAL_DUST, MAT_ENCHANTED_CRYSTAL, "Stone of Purity",
 ]
 
 

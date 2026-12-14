@@ -95,8 +95,8 @@ _gold_history = {}      # char_id -> deque[(t, gold)]
 _running = True
 # Consecutive WS/toggle failures per char -> exponential backoff. This is for
 # TRANSIENT server errors, NOT for "the char is disposable."
-_fail = {cid: 0 for cid in CHARACTERS}
-_last_attempt = {cid: 0.0 for cid in CHARACTERS}
+_fail = dict.fromkeys(CHARACTERS, 0)
+_last_attempt = dict.fromkeys(CHARACTERS, 0.0)
 # Char currently resting in the SAFE_ZONE after being rotated OUT of a farm
 # slot (2026-08-05 HermesHeal death fix). While sheltered, the ensure pass
 # MUST NOT drag it back to its zone — it's safely idle by design. rotate_slots
@@ -202,7 +202,7 @@ async def toggle_af(rest, cid, cfg, on=True, confirm_s=10):
     if a is None:
         return False, 'connect-failed'
     try:
-        for attempt in range(3):
+        for _ in range(3):
             st = _detail(a.rest, cid) or {}
             a.is_autofarming = bool(st.get('af'))  # LIST truth, not detail None
             if a.is_autofarming == on:
@@ -582,12 +582,12 @@ async def rotate_slots(rest, cid_list, target_zone=PARTY_ZONE):
         # Travel while still farming — the victim's own WS is fine; only the
         # 2-farmer cap matters and it's not being evicted (it's a farmer).
         try:
-            ok_t, msg_t = await travel_to_zone(rest, victim, v_cfg, SAFE_ZONE)
+            _, msg_t = await travel_to_zone(rest, victim, v_cfg, SAFE_ZONE)
             out.append(f'{v_cfg["name"]}:rot-shelter:{msg_t}')
             await asyncio.sleep(2)
         except Exception as e:
             out.append(f'{v_cfg["name"]}:rot-shelter-fail:{e}')
-    ok, msg = await toggle_af(rest, victim, v_cfg, on=False)
+    _, msg = await toggle_af(rest, victim, v_cfg, on=False)
     out.append(f'{v_cfg["name"]}:rot-pause:{msg}')
     _sheltered[victim] = time.time()  # ensure pass must not drag it back
     await asyncio.sleep(3)
@@ -597,13 +597,13 @@ async def rotate_slots(rest, cid_list, target_zone=PARTY_ZONE):
     c_st = rest_state(rest, cid) or {}
     if c_st.get('zone') == SAFE_ZONE:
         try:
-            ok_t, msg_t = await travel_to_zone(rest, cid, CHARACTERS[cid],
-                                               CHAR_ZONE.get(cid, target_zone))
+            _, msg_t = await travel_to_zone(rest, cid, CHARACTERS[cid],
+                                            CHAR_ZONE.get(cid, target_zone))
             out.append(f'{CHARACTERS[cid]["name"]}:rot-travel:{msg_t}')
             await asyncio.sleep(2)
         except Exception as e:
             out.append(f'{CHARACTERS[cid]["name"]}:rot-travel-fail:{e}')
-    ok, msg = await toggle_af(rest, cid, CHARACTERS[cid], on=True)
+    _, msg = await toggle_af(rest, cid, CHARACTERS[cid], on=True)
     out.append(f'{CHARACTERS[cid]["name"]}:rot-in:{msg}')
     await asyncio.sleep(3)
     # The rotated-out char is now in the safe city — the ensure pass will
@@ -655,7 +655,7 @@ async def pool_gold_cycle(rest, cid_list, npc_id=1051, keep=80000, fill_to=15000
         return out
 
 
-async def progression_pass(rest, cid_list, max_s=25):
+async def progression_pass(rest, cid_list):
     """Briefly connect each char so its connect-path progression runs.
 
     2026-08-05 discovery: the PERMANENT farmer (BuffBot holds one of the 2

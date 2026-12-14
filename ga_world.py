@@ -75,20 +75,8 @@ class WorldData:
             return None
         if from_zone == to_zone:
             return [from_zone]
-        visited = {from_zone: None}
-        queue = [from_zone]
-        found = False
-        while queue and not found:
-            cur = queue.pop(0)
-            for edge in self.adjacency.get(cur, []):
-                target = edge['target_id']
-                if target not in visited:
-                    visited[target] = cur
-                    if target == to_zone:
-                        found = True
-                        break
-                    queue.append(target)
-        if not found:
+        visited = self._bfs_visit(from_zone, to_zone)
+        if to_zone not in visited:
             return None
         # Reconstruct path
         path = [to_zone]
@@ -98,6 +86,21 @@ class WorldData:
         return path
 
     
+    def _bfs_visit(self, from_zone, to_zone):
+        """BFS from from_zone; returns {zone: predecessor} incl. start."""
+        visited = {from_zone: None}
+        queue = [from_zone]
+        while queue:
+            cur = queue.pop(0)
+            for edge in self.adjacency.get(cur, []):
+                target = edge['target_id']
+                if target not in visited:
+                    visited[target] = cur
+                    if target == to_zone:
+                        return visited
+                    queue.append(target)
+        return visited
+
     def get_nearby_zones(self, zone_id=None, max_hops=2):
         '''Get zones within N hops of current zone.'''
         if zone_id is None or zone_id not in self.adjacency:

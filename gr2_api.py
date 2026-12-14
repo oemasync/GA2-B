@@ -3,8 +3,10 @@ import json
 import urllib.request
 from gr2_config import API_BASE
 
+JSON_CONTENT_TYPE = 'application/json'
+
 def api_post(path, data, token=None):
-    headers = {'Content-Type': 'application/json'}
+    headers = {'Content-Type': JSON_CONTENT_TYPE}
     if token:
         headers['Authorization'] = f'Bearer {token}'
     req = urllib.request.Request(
@@ -20,14 +22,14 @@ def api_post(path, data, token=None):
 def api_get(path, token):
     req = urllib.request.Request(
         f'{API_BASE}{path}',
-        headers={'Authorization': f'Bearer {token}', 'Accept': 'application/json'}
+        headers={'Authorization': f'Bearer {token}', 'Accept': JSON_CONTENT_TYPE}
     )
     with urllib.request.urlopen(req, timeout=15) as resp:
         return json.loads(resp.read())
 
 
 def api_put(path, data, token):
-    headers = {'Content-Type': 'application/json'}
+    headers = {'Content-Type': JSON_CONTENT_TYPE}
     if token:
         headers['Authorization'] = f'Bearer {token}'
     req = urllib.request.Request(

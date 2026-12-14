@@ -135,7 +135,7 @@ class AgentCoordinator:
         # Progression
         if now - self._last_progression_check > self._progression_check_interval:
             self._last_progression_check = now
-            await self._progression_check()
+            self._progression_check()
 
         # Report
         if now - self._last_report_time > self._report_interval:
@@ -519,7 +519,7 @@ class AgentCoordinator:
                 # Wait for party state to confirm join (poll is_in_party)
                 self.analytics.log(f'  Waiting for {member.name} to join party...')
                 joined = False
-                for attempt in range(10):  # 5s total
+                for _ in range(10):  # 5s total
                     await asyncio.sleep(0.5)
                     if member.is_in_party or leader.is_in_party:
                         joined = True
@@ -539,13 +539,13 @@ class AgentCoordinator:
                         continue
                     if getattr(member, '_pending_invite_from', None) == leader_id:
                         await member.party_accept(leader_id)
-                        for attempt in range(10):
+                        for _ in range(10):
                             await asyncio.sleep(0.5)
                             if member.is_in_party or leader.is_in_party:
                                 self.analytics.log(f'  ✓ {member.name} joined party (retry)')
                                 break
 
-    async def _progression_check(self):
+    def _progression_check(self):
         '''Check gear, zones, and suggest improvements.
         Only recommends directly-reachable zones (server only supports single-hop travel).'''
         for cid, agent in self.chars.items():
@@ -579,7 +579,7 @@ class AgentCoordinator:
         self.analytics.log('✅ AgentCoordinator stopped')
 
     
-    async def cmd_zones(self):
+    def cmd_zones(self):
         '''Show zone recommendations for all chars.'''
         for cid, agent in self.chars.items():
             if agent.level:
@@ -588,7 +588,7 @@ class AgentCoordinator:
                     zones = ', '.join('{} ({})'.format(z['id'], z['name']) for z in best)
                     self.analytics.log(f'[{agent.name}] Lv{agent.level} best zones: {zones}')
 
-    async def cmd_gear(self, char_id=None):
+    def cmd_gear(self, char_id=None):
         '''Show gear status.'''
         targets = [char_id] if char_id else list(self.chars.keys())
         for cid in targets:
@@ -604,13 +604,13 @@ class AgentCoordinator:
                     name = item.get('itemName', '?')
                     self.analytics.log(f'  {slot}: {name}')
 
-    async def cmd_report(self):
+    def cmd_report(self):
         '''Show full analytics report.'''
         report = self.analytics.report()
         if report:
             self.analytics.log(report)
 
-    async def cmd_inventory(self, char_id=None):
+    def cmd_inventory(self, char_id=None):
         '''Show inventory for a character.'''
         if char_id not in self.chars:
             return
@@ -624,7 +624,7 @@ class AgentCoordinator:
                 qty = item.get('quantity', 1)
                 self.analytics.log(f'  {name} x{qty}')
 
-    async def cmd_rest_config(self, hp_pct=None, mp_pct=None):
+    def cmd_rest_config(self, hp_pct=None, mp_pct=None):
         '''Configure auto-rest for all characters.'''
         for cid, agent in self.chars.items():
             if hp_pct is not None:
@@ -633,13 +633,13 @@ class AgentCoordinator:
                 agent.rest_mp_threshold = mp_pct / 100.0
         self.analytics.log(f'Rest thresholds: HP<={hp_pct}% MP<={mp_pct}%')
 
-    async def cmd_buy(self, char_id=None, item_id=None, npc_id=8, quantity=1):
+    def cmd_buy(self, char_id=None, item_id=None, npc_id=8, quantity=1):
         '''Buy item from shop.'''
         if char_id in self.chars:
             result = self.chars[char_id].buy_item(npc_id, item_id, quantity)
             self.analytics.log(f'Buy result: {result}')
 
-    async def cmd_quests(self, char_id=None):
+    def cmd_quests(self, char_id=None):
         '''Show available and active quests for a character.'''
         if char_id not in self.chars:
             return
@@ -655,17 +655,17 @@ class AgentCoordinator:
             for q in available[:5]:
                 self.analytics.log('  {}'.format(q.get('name', '?')))
 
-    async def cmd_accept_quest(self, char_id=None, quest_id=None):
+    def cmd_accept_quest(self, char_id=None, quest_id=None):
         if char_id in self.chars and quest_id:
             result = self.chars[char_id].accept_quest(quest_id)
             self.analytics.log(f'Accept quest {quest_id}: {result}')
 
-    async def cmd_claim_quest(self, char_id=None, quest_id=None):
+    def cmd_claim_quest(self, char_id=None, quest_id=None):
         if char_id in self.chars and quest_id:
             result = self.chars[char_id].claim_quest(quest_id)
             self.analytics.log(f'Claim quest {quest_id}: {result}')
 
-    async def cmd_sell_junk(self, char_id=None):
+    def cmd_sell_junk(self, char_id=None):
         '''Auto-sell vendor trash.'''
         targets = [char_id] if char_id else list(self.chars.keys())
         for cid in targets:
@@ -677,23 +677,23 @@ class AgentCoordinator:
             if sold:
                 self.analytics.log(f'[{agent.name}] Sold {sold} junk items')
 
-    async def cmd_warehouse(self, char_id=None):
+    def cmd_warehouse(self, char_id=None):
         '''Show warehouse status.'''
         if char_id in self.chars:
             gold = self.chars[char_id].warehouse_gold()
             self.analytics.log(f'[{self.chars[char_id].name}] Warehouse gold: {gold:,}')
 
-    async def cmd_warehouse_deposit_gold(self, char_id=None, amount=None):
+    def cmd_warehouse_deposit_gold(self, char_id=None, amount=None):
         if char_id in self.chars and amount:
             result = self.chars[char_id].warehouse_deposit_gold(amount)
             self.analytics.log(f'Deposit {amount} gold: {result}')
 
-    async def cmd_warehouse_withdraw_gold(self, char_id=None, amount=None):
+    def cmd_warehouse_withdraw_gold(self, char_id=None, amount=None):
         if char_id in self.chars and amount:
             result = self.chars[char_id].warehouse_withdraw_gold(amount)
             self.analytics.log(f'Withdraw {amount} gold: {result}')
 
-    async def cmd_transfer_gold(self, from_id=None, to_id=None, amount=None):
+    def cmd_transfer_gold(self, from_id=None, to_id=None, amount=None):
         '''Transfer gold from one char to another via warehouse (both need to be in a city).'''
         if from_id in self.chars and to_id in self.chars and amount:
             # Withdraw from source, deposit to target via warehouse
@@ -701,7 +701,7 @@ class AgentCoordinator:
             self.analytics.log(f'Transfer {amount} gold from {self.chars[from_id].name}: {result}')
             # Note: target needs to be in same city to withdraw
 
-    async def cmd_craft(self, char_id=None, recipe_id=None, quantity=1):
+    def cmd_craft(self, char_id=None, recipe_id=None, quantity=1):
         if char_id in self.chars and recipe_id:
             result = self.chars[char_id].craft_recipe(recipe_id, quantity)
             self.analytics.log(f'Craft {recipe_id} x{quantity}: {result}')
@@ -723,7 +723,7 @@ class AgentCoordinator:
             if not char_id:
                 self.combat_enabled = False
 
-    async def cmd_combat_status(self):
+    def cmd_combat_status(self):
         '''Show combat AI status for all characters.'''
         for cid, agent in self.chars.items():
             state = agent.combat_state if agent.combat_enabled else 'DISABLED'
@@ -752,9 +752,9 @@ async def main():
                 char_id = int(args[1]) if len(args) > 1 else None
                 await coord.cmd_combat(action, char_id)
             elif command == 'status':
-                await coord.cmd_combat_status()
+                coord.cmd_combat_status()
             elif command == 'report':
-                await coord.cmd_report()
+                coord.cmd_report()
             elif command == 'quit' or command == 'exit':
                 break
             elif command == 'help':

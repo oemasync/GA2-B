@@ -16,13 +16,12 @@ else:
         with open(env_path) as f:
             for line in f:
                 line = line.strip()
-                if line and not line.startswith('#'):
-                    if '=' in line:
-                        k, v = line.split('=', 1)
-                        if k == 'GR2_EMAIL':
-                            email = v
-                        elif k == 'GR2_PASSWORD':
-                            password = v
+                if line and not line.startswith('#') and '=' in line:
+                    k, v = line.split('=', 1)
+                    if k == 'GR2_EMAIL':
+                        email = v
+                    elif k == 'GR2_PASSWORD':
+                        password = v
     if email and password:
         CREDENTIALS = {"email": email, "password": password}
     # (missing creds: CREDENTIALS stays {} — orchestrator checks & exits)
