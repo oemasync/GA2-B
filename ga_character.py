@@ -2845,88 +2845,72 @@ class CharacterAgent:
     # HEALER COMBAT AI
     # ═════════════════════════════════════════
 
+    def _healer_mp_gate(self):
+        """MP reserve fraction for DPS (1.5x cheapest heal, fallback 0.35).
+
+        Returns None in solo mode (no party to reserve MP for).
+        """
+        if not self.party_members:
+            return None
+        cheapest_heal = None
+        for s in self.skills:
+            if s.get('type') == 'heal' and not s.get('isPassive'):
+                mp = s.get('mpCost', 0)
+                if cheapest_heal is None or mp < cheapest_heal:
+                    cheapest_heal = mp
+        if cheapest_heal and self.max_mp > 0:
+            return cheapest_heal / self.max_mp * 1.5  # 1.5x safety buffer
+        return 0.35  # fallback
+
+    async def _healer_self_preserve(self, hp_pct):
+        """True when self-preservation handled this tick (stop here)."""
+        solo_buffer = 0.15 if not self.party_members else 0.0
+        self_preserve_threshold = 0.40 + solo_buffer
+        if hp_pct >= self_preserve_threshold:
+            return False
+        if await self._heal_party_members():
+            return True  # Wait for heal to land
+        # Heal failed (cooldown/no MP) — try resting instead of standing idle
+        if await self._check_rest_needed():
+            return True
+        # Still can't rest either — don't engage at critical HP
+        return hp_pct < 0.30
+
+    async def _healer_pick_target(self):
+        tank_target = self._get_tank_target()
+        target = None
+        if tank_target and any(m.get('id') == tank_target.get('id') for m in self.monsters):
+            target = tank_target
+        if not target:
+            target = self._select_best_target()
+        return target
+
     async def _healer_tick(self):
         """Healer combat — keep party alive first, DPS when safe."""
         if await self._respawn_if_dead():
             return
-        
-        # Self-preservation: must be alive to heal others.
-        # In solo mode (no party members), monsters damage the healer directly
-        # with no tank to absorb. Raise the threshold from 40% to 55% so the
-        # healer stops to self-heal before HP drops critically low. The extra
-        # buffer gives the heal cast time to land even under monster fire.
         hp_pct = self.hp / max(self.max_hp, 1)
-        solo_buffer = 0.15 if not self.party_members else 0.0
-        self_preserve_threshold = 0.40 + solo_buffer
-        if hp_pct < self_preserve_threshold:
-            healed = await self._heal_party_members()
-            if healed:
-                return  # Wait for heal to land
-            # Heal failed (cooldown/no MP) — try resting instead of standing idle
-            if await self._check_rest_needed():
-                return
-            # Still can't rest either — don't engage at critical HP
-            if hp_pct < 0.30:
-                return
-
-        # Check party HP and heal if needed BEFORE rest check.
-        # _check_rest_needed() following this will return True if rest is
-        # needed, but if rest fails (server rejects mid-combat rest), the
-        # tick is wasted. By healing first, we ensure self-preservation
-        # happens even when rest is attempted on the same tick.
-        # After healing, check rest. If rest is successful, it will restore
-        # HP/MP faster than killing monsters. If rest fails (server rejection),
-        # the next tick heals again and DPSes (no rest check on next tick
-        # when is_resting is False and monsters exist).
-        healed = await self._heal_party_members()
-        if healed:
-            # If we just healed, skip attack this tick to let mana regen
+        # Self-preservation: must be alive to heal others (55% solo, 40% party).
+        if await self._healer_self_preserve(hp_pct):
             return
-
+        # Check party HP and heal BEFORE rest check so self-preservation
+        # happens even when rest is attempted on the same tick.
+        if await self._heal_party_members():
+            return  # Skip attack this tick to let mana regen
         if await self._check_rest_needed():
             return
-
-        # Only DPS if nobody needs healing and we have spare MP
-        # Dynamic MP gate: reserve enough for the cheapest heal
         self._clean_monsters()
         if not self.monsters:
             self.combat_state = 'IDLE'
             return
-
-        # Only reserve MP for healing when party members exist.
-        # In solo mode, there's nobody to heal but self (already handled by
-        # _heal_party_members at line 2560 above). Skipping the gate lets
-        # the healer DPS freely without wasting MP reservation on no one.
-        if self.party_members:
-            cheapest_heal = None
-            for s in self.skills:
-                if s.get('type') == 'heal' and not s.get('isPassive'):
-                    mp = s.get('mpCost', 0)
-                    if cheapest_heal is None or mp < cheapest_heal:
-                        cheapest_heal = mp
-            if cheapest_heal and self.max_mp > 0:
-                mp_gate = cheapest_heal / self.max_mp * 1.5  # 1.5x safety buffer
-            else:
-                mp_gate = 0.35  # fallback
-            mp_pct = self.mp / max(self.max_mp, 1)
-            if mp_pct < mp_gate:
-                # Save MP for urgent healing only, don't attack
-                return
-
-        # Attack the tank's target (focus fire)
-        tank_target = self._get_tank_target()
-        target = None
-        if tank_target:
-            if any(m.get('id') == tank_target.get('id') for m in self.monsters):
-                target = tank_target
-        if not target:
-            target = self._select_best_target()
+        mp_gate = self._healer_mp_gate()
+        if mp_gate is not None and self.mp / max(self.max_mp, 1) < mp_gate:
+            return  # Save MP for urgent healing only, don't attack
+        target = await self._healer_pick_target()
         if not target:
             return
-
         self.current_target = target
         self.combat_state = 'FIGHTING'
-        # Initiate attack if new target, then use skills
         if not self._target_attack_initiated:
             await self._attack_target(target['id'])
         else:
