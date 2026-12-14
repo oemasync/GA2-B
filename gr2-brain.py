@@ -94,6 +94,112 @@ async def _supervise_daemon(state, chars):
     # ─────────────────────────────────────────────────
 
 
+def _status_weapon_stats(weapon_item):
+    wpn_stats = {}
+    if weapon_item.get('statsJson'):
+        try:
+            wpn_stats = json.loads(weapon_item['statsJson'])
+        except Exception:
+            pass
+    return wpn_stats
+
+
+def _status_armor_stats(equipped_slots):
+    armor_stats = {"pdef": 0, "mdef": 0, "count": 0}
+    for slot_name in ['body', 'legs', 'head', 'gloves', 'boots']:
+        piece = equipped_slots.get(slot_name, {})
+        if piece and piece.get('statsJson'):
+            try:
+                ps = json.loads(piece['statsJson'])
+                armor_stats['pdef'] += ps.get('p_def', 0)
+                armor_stats['mdef'] += ps.get('m_def', 0)
+                armor_stats['count'] += 1
+            except Exception:
+                pass
+    return armor_stats
+
+
+def _status_armor_set_name(body_name):
+    low = body_name.lower()
+    # Order preserved from the original if/elif chain.
+    if 'apprentice' in low:
+        return 'Apprentice'
+    if 'silk' in low:
+        return 'Silk'
+    if 'mithril' in low and 'robe' in low:
+        return 'Mithril Robe'
+    for needle, label in [('hardened', 'Hardened'), ('manticore', 'Manticore'),
+                          ('steel', 'Steel'), ('brigandine', 'Brigandine')]:
+        if needle in low:
+            return label
+    if 'chain mail' in low or 'chain' in low:
+        return 'Chain Mail'
+    if 'leather' in low:
+        return 'Leather'
+    # Extracted from a nested conditional expression (GitRoll MAJOR):
+    # the fallback first-word-or-'Mixed' logic as its own statement.
+    return body_name.split(' ')[0] if body_name else 'Mixed'
+
+
+def _status_enrich_char(state, c):
+    cid = c['id']
+    try:
+        inv = api_get(f'/api/inventory/{cid}', state.token)
+        c['_inv'] = inv
+    except Exception:
+        c['_inv'] = {'equipped': [], 'bag': []}
+    equipped = c['_inv'].get('equipped', [])
+    equipped_slots = {e.get('equippedSlot', e.get('slot', '?')): e for e in equipped}
+    weapon_item = (equipped_slots.get('main_hand') or
+                   equipped_slots.get('two_hand') or {})
+    wpn_stats = _status_weapon_stats(weapon_item)
+    c['_equipped'] = equipped_slots
+    c['_weapon'] = weapon_item.get('itemName', 'NONE')
+    c['_weapon_stats'] = wpn_stats
+    c['_armor_stats'] = _status_armor_stats(equipped_slots)
+    body_name = equipped_slots.get('body', {}).get('itemName', '')
+    c['_armor_set'] = _status_armor_set_name(body_name)
+    return equipped_slots, wpn_stats
+
+
+def _status_report_char(state, c, equipped_slots, wpn_stats):
+    name = c['name']
+    lv = c['level']
+    cls = c.get('class', '?')
+    hp = c.get('hp', 0)
+    mhp = c.get('maxHp', 1)
+    mp = c.get('mp', 0)
+    mmp = c.get('maxMp', 1)
+    gold = c.get('gold', 0)
+    zn = state.get_zone_name(c['currentZoneId'])
+    af = c.get('isAutoFarming', False)
+    st = c.get('state', '?')
+    dead = c.get('state') == 'dead' or hp <= 0
+    status_icon = '☠️' if dead else ('⚙️' if af else '🛑')
+    hp_str = f"{hp}/{mhp}"
+    mp_str = f"{mp}/{mmp}"
+    state.log(f"{status_icon} {name} — Lv{lv} {cls}  HP:{hp_str} MP:{mp_str}  💰{gold:,}g  📍{zn}  {'AutoFarm' if af else st}")
+    if not af and not dead and st != 'combat':
+        state.log(f"     ⚠️ Not auto-farming (state: {st})")
+    wpn_name = c.get('_weapon', 'NONE')
+    if cls == 'wizard':
+        state.log(f"     🗡️ {wpn_name} (M.Atk: {wpn_stats.get('m_atk', 0)})")
+    elif cls == 'fighter':
+        state.log(f"     🗡️ {wpn_name} (P.Atk: {wpn_stats.get('p_atk', 0)})")
+    else:
+        state.log(f"     🗡️ {wpn_name}")
+    acc_parts = []
+    for slot, icon in [('ring1', '💍'), ('ring2', '💍'), ('amulet', '📿')]:
+        piece = equipped_slots.get(slot, {})
+        if piece:
+            acc_parts.append(f"{icon}{piece.get('itemName', '?')}")
+    if acc_parts:
+        state.log(f"     {' '.join(acc_parts)}")
+    armor_set = c.get('_armor_set', '?')
+    astats = c.get('_armor_stats', {})
+    state.log(f"     🛡️ {armor_set} set (P.Def {astats.get('pdef', 0)}, M.Def {astats.get('mdef', 0)})")
+
+
 def _status_report(state, chars):
     # 1. CHARACTER STATUS REPORT
     # ─────────────────────────────────────────────────
@@ -101,127 +207,9 @@ def _status_report(state, chars):
     state.log("CHARACTER STATUS")
     state.log("─" * 50)
 
-    # Enrich with inventory data
     for c in chars:
-        cid = c['id']
-        name = c['name']
-        lv = c['level']
-        cls = c.get('class', '?')
-        hp = c.get('hp', 0)
-        mhp = c.get('maxHp', 1)
-        mp = c.get('mp', 0)
-        mmp = c.get('maxMp', 1)
-        gold = c.get('gold', 0)
-        zid = c['currentZoneId']
-        zn = state.get_zone_name(zid)
-        af = c.get('isAutoFarming', False)
-        st = c.get('state', '?')
-        dead = c.get('state') == 'dead' or hp <= 0
-
-        # Get inventory for gear checks
-        try:
-            inv = api_get(f'/api/inventory/{cid}', state.token)
-            c['_inv'] = inv
-        except Exception:
-            c['_inv'] = {'equipped': [], 'bag': []}
-
-        equipped = c['_inv'].get('equipped', [])
-        equipped_slots = {e.get('equippedSlot', e.get('slot', '?')): e for e in equipped}
-
-        # Get equipped weapon
-        weapon_item = (equipped_slots.get('main_hand') or
-                       equipped_slots.get('two_hand') or {})
-        wpn_name = weapon_item.get('itemName', 'NONE')
-        wpn_stats = {}
-        if weapon_item.get('statsJson'):
-            try:
-                wpn_stats = json.loads(weapon_item['statsJson'])
-            except Exception:
-                pass
-
-        c['_equipped'] = equipped_slots
-        c['_weapon'] = wpn_name
-        c['_weapon_stats'] = wpn_stats
-
-        # Compute armor stats from equipped pieces
-        armor_stats = {"pdef": 0, "mdef": 0, "count": 0}
-        for slot_name in ['body', 'legs', 'head', 'gloves', 'boots']:
-            piece = equipped_slots.get(slot_name, {})
-            if piece and piece.get('statsJson'):
-                try:
-                    ps = json.loads(piece['statsJson'])
-                    armor_stats['pdef'] += ps.get('p_def', 0)
-                    armor_stats['mdef'] += ps.get('m_def', 0)
-                    armor_stats['count'] += 1
-                except Exception:
-                    pass
-        c['_armor_stats'] = armor_stats
-
-        # Determine effective armor set name
-        body_piece = equipped_slots.get('body', {})
-        body_name = body_piece.get('itemName', '')
-        if 'apprentice' in body_name.lower():
-            c['_armor_set'] = 'Apprentice'
-        elif 'silk' in body_name.lower():
-            c['_armor_set'] = 'Silk'
-        elif 'mithril' in body_name.lower() and 'robe' in body_name.lower():
-            c['_armor_set'] = 'Mithril Robe'
-        elif 'hardened' in body_name.lower():
-            c['_armor_set'] = 'Hardened'
-        elif 'manticore' in body_name.lower():
-            c['_armor_set'] = 'Manticore'
-        elif 'steel' in body_name.lower():
-            c['_armor_set'] = 'Steel'
-        elif 'brigandine' in body_name.lower():
-            c['_armor_set'] = 'Brigandine'
-        elif 'chain mail' in body_name.lower() or 'chain' in body_name.lower():
-            c['_armor_set'] = 'Chain Mail'
-        elif 'leather' in body_name.lower():
-            c['_armor_set'] = 'Leather'
-        else:
-            # Extracted from a nested conditional expression (GitRoll MAJOR):
-            # the fallback first-word-or-'Mixed' logic as its own statement.
-            if body_name:
-                c['_armor_set'] = body_name.split(' ')[0]
-            else:
-                c['_armor_set'] = 'Mixed'
-
-        # Status line
-        status_icon = '☠️' if dead else ('⚙️' if af else '🛑')
-        hp_str = f"{hp}/{mhp}"
-        mp_str = f"{mp}/{mmp}"
-        state.log(f"{status_icon} {name} — Lv{lv} {cls}  HP:{hp_str} MP:{mp_str}  💰{gold:,}g  📍{zn}  {'AutoFarm' if af else st}")
-        if not af and not dead and st != 'combat':
-            state.log(f"     ⚠️ Not auto-farming (state: {st})")
-
-        # Gear line
-        if cls == 'wizard':
-            matk = wpn_stats.get('m_atk', 0)
-            state.log(f"     🗡️ {wpn_name} (M.Atk: {matk})")
-        elif cls == 'fighter':
-            patk = wpn_stats.get('p_atk', 0)
-            state.log(f"     🗡️ {wpn_name} (P.Atk: {patk})")
-        else:
-            state.log(f"     🗡️ {wpn_name}")
-
-        # Accessory line
-        acc_parts = []
-        ring1 = equipped_slots.get('ring1', {})
-        ring2 = equipped_slots.get('ring2', {})
-        amulet = equipped_slots.get('amulet', {})
-        if ring1:
-            acc_parts.append(f"💍{ring1.get('itemName','?')}")
-        if ring2:
-            acc_parts.append(f"💍{ring2.get('itemName','?')}")
-        if amulet:
-            acc_parts.append(f"📿{amulet.get('itemName','?')}")
-        if acc_parts:
-            state.log(f"     {' '.join(acc_parts)}")
-
-        # Armor line
-        armor_set = c.get('_armor_set', '?')
-        astats = c.get('_armor_stats', {})
-        state.log(f"     🛡️ {armor_set} set (P.Def {astats.get('pdef',0)}, M.Def {astats.get('mdef',0)})")
+        equipped_slots, wpn_stats = _status_enrich_char(state, c)
+        _status_report_char(state, c, equipped_slots, wpn_stats)
 
     state.log(f"\n💰 TOTAL GOLD: {state.total_gold:,}g")
 
