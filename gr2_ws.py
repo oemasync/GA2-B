@@ -2,7 +2,6 @@
 import json
 import asyncio
 import time
-import websockets
 from gr2_config import WS_BASE
 
 # === WS COMMAND ===
