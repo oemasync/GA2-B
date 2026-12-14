@@ -485,6 +485,19 @@ class CharacterAgent:
             return True
         return False
 
+    def _handle_respawn_threat(self, msg_type, payload):
+        """respawn / attackers / threat segment of _handle_message."""
+        if msg_type == 'respawn:complete':
+            self._handle_respawn_complete(payload)
+            return True
+        if msg_type == 'combat:attackers_update':
+            self.attackers = payload.get('attackers', [])
+            return True
+        if msg_type == 'combat:threat_update':
+            self._handle_threat_update(payload)
+            return True
+        return False
+
     def _handle_message(self, data: dict):
         msg_type = data.get('type', '')
         payload = data.get('payload', {})
@@ -502,12 +515,8 @@ class CharacterAgent:
             pass  # Server waiting state needs no client-side transition.
         elif self._handle_monster_spawned(msg_type, payload):
             pass
-        elif msg_type == 'respawn:complete':
-            self._handle_respawn_complete(payload)
-        elif msg_type == 'combat:attackers_update':
-            self.attackers = payload.get('attackers', [])
-        elif msg_type == 'combat:threat_update':
-            self._handle_threat_update(payload)
+        elif self._handle_respawn_threat(msg_type, payload):
+            pass
         elif self._handle_travel_target(msg_type, payload):
             pass
         elif msg_type.startswith('party:'):
@@ -2653,6 +2662,20 @@ class CharacterAgent:
             # Clear hunting zone on error so we don't try to travel to a broken state
             self._hunting_zone_id = None
 
+    def _dps_pick_target(self):
+        """Tank's live target, else best monster, else None."""
+        tank_target = self._get_tank_target()
+        if tank_target and any(m.get('id') == tank_target.get('id') for m in self.monsters):
+            return tank_target
+        return self._select_best_target()
+
+    async def _dps_emergency_self_heal(self):
+        """True (tick ends) when the <25% HP self-heal fired."""
+        hp_pct = self.hp / max(self.max_hp, 1)
+        if hp_pct < 0.25:
+            return await self._heal_party_members()
+        return False
+
     async def _dps_tick(self):
         """DPS combat — focus fire the tank's target, nuke it down."""
         if await self._respawn_if_dead():
@@ -2666,11 +2689,8 @@ class CharacterAgent:
         # DPS should NOT interrupt damage output for minor HP loss — let the healer
         # or rest system handle recovery. Magic findings (tick14-15): 40% threshold
         # caused 0-8 dmg/min heal loop; 25% threshold gives 5-10x more combat uptime.
-        hp_pct = self.hp / max(self.max_hp, 1)
-        if hp_pct < 0.25:
-            healed = await self._heal_party_members()
-            if healed:
-                return  # Skip attack this tick, let heal land
+        if await self._dps_emergency_self_heal():
+            return  # Skip attack this tick, let heal land
 
         self._clean_monsters()
         if not self.monsters:
@@ -2678,17 +2698,7 @@ class CharacterAgent:
             return
 
         # Focus fire: attack the tank's current target
-        tank_target = self._get_tank_target()
-        target = None
-
-        if tank_target:
-            # Check if tank's target is still alive
-            if any(m.get('id') == tank_target.get('id') for m in self.monsters):
-                target = tank_target
-
-        if not target:
-            target = self._select_best_target()
-
+        target = self._dps_pick_target()
         if not target:
             return
 
@@ -3025,29 +3035,41 @@ class CharacterAgent:
         return 0.01
 
     
+    def _skill_gate_phase1(self, c, sid, skill_info, now):
+        """Identity/cooldown gates. True = keep evaluating."""
+        if not sid or not c.get('autoEnabled'):
+            return False
+        if skill_info and skill_info.get('isPassive'):
+            return False
+        if sid in self.skill_cooldowns and now < self.skill_cooldowns[sid]:
+            return False
+        return True
+
+    def _skill_gate_phase2(self, c, sid, skill_info, target_id, now, hp_pct, mp_pct, current_weapon):
+        """Weapon/DoT/HP-MP/MP-cost gates. True = keep evaluating."""
+        if skill_info and not self._check_weapon_requirement(skill_info.get('requiredWeapons', []), current_weapon):
+            return False
+        if self._is_dot_skill(skill_info) and sid in self._dot_skills and target_id in self._dot_skills[sid] and now < self._dot_skills[sid][target_id]:
+            return False
+        if self._is_skill_gated(c, hp_pct, mp_pct):
+            return False
+        if skill_info:
+            if self.mp < skill_info.get('mpCost', 0):
+                return False
+        elif mp_pct < 0.05:
+            return False
+        return True
+
     def _skill_usable(self, c, target_id, now, hp_pct, mp_pct, current_weapon):
         """Gate checks for one rotation entry. Returns (sid, skill_info, cast_ms)
         or None when skipped. Target-death aborts the whole tick via exception-free
         sentinel: caller checks _target_alive separately before firing."""
         sid = c.get('skillId')
-        if not sid or not c.get('autoEnabled'):
-            return None
         skill_info = next((s for s in self.skills if s.get('id') == sid), None)
-        if skill_info and skill_info.get('isPassive'):
-            return None
-        if sid in self.skill_cooldowns and now < self.skill_cooldowns[sid]:
+        if not self._skill_gate_phase1(c, sid, skill_info, now):
             return None
         cast_ms = (skill_info.get('castTimeMs', 0) or 0) if skill_info else 0
-        if skill_info and not self._check_weapon_requirement(skill_info.get('requiredWeapons', []), current_weapon):
-            return None
-        if self._is_dot_skill(skill_info) and sid in self._dot_skills and target_id in self._dot_skills[sid] and now < self._dot_skills[sid][target_id]:
-            return None
-        if self._is_skill_gated(c, hp_pct, mp_pct):
-            return None
-        if skill_info:
-            if self.mp < skill_info.get('mpCost', 0):
-                return None
-        elif mp_pct < 0.05:
+        if not self._skill_gate_phase2(c, sid, skill_info, target_id, now, hp_pct, mp_pct, current_weapon):
             return None
         if skill_info and skill_info.get('type') == 'heal':
             return None
@@ -3073,9 +3095,8 @@ class CharacterAgent:
             dot_duration = skill_info.get('duration', skill_info.get('effectTime', 8.0)) if skill_info else 8.0
             self._dot_skills.setdefault(sid, {})[target_id] = now + dot_duration
 
-    def _stagger_cd_wake(self, now):
-        """Wake just before the shortest remaining cooldown expires
-        (extracted; keeps the original two staggered sets, last wins)."""
+    def _shortest_cd_pass1(self, now):
+        """Pass 1: shortest cooldown among non-passive auto-enabled skills."""
         shortest_cd = None
         for c2 in self.auto_config:
             sid2 = c2.get('skillId')
@@ -3088,9 +3109,10 @@ class CharacterAgent:
                 remaining = self.skill_cooldowns[sid2] - now
                 if shortest_cd is None or remaining < shortest_cd:
                     shortest_cd = remaining
-        if shortest_cd is not None:
-            self._next_action_time = now + min(max(shortest_cd - 0.1, 0.05), 1.0)
-        now2 = time.time()
+        return shortest_cd
+
+    def _shortest_cd_pass2(self, now2):
+        """Pass 2: shortest remaining cooldown (all auto-enabled skills)."""
         shortest_cd = None
         for c in self.auto_config:
             if not c.get('autoEnabled'):
@@ -3103,6 +3125,16 @@ class CharacterAgent:
                 remaining = cd - now2
                 if shortest_cd is None or remaining < shortest_cd:
                     shortest_cd = remaining
+        return shortest_cd
+
+    def _stagger_cd_wake(self, now):
+        """Wake just before the shortest remaining cooldown expires
+        (extracted; keeps the original two staggered sets, last wins)."""
+        shortest_cd = self._shortest_cd_pass1(now)
+        if shortest_cd is not None:
+            self._next_action_time = now + min(max(shortest_cd - 0.1, 0.05), 1.0)
+        now2 = time.time()
+        shortest_cd = self._shortest_cd_pass2(now2)
         if shortest_cd is not None and shortest_cd > 0.2:
             self._next_action_time = now2 + min(shortest_cd - 0.05, 1.0)
 
@@ -3360,6 +3392,45 @@ class CharacterAgent:
         return self.rest.post(f'''/api/inventory/{self.char_id}/unequip''', {
             'slot': slot })
 
+    def _weapon_stat_index(self, inv):
+        """(stat_idx, cur_best) from REST class + equipped catalog stats."""
+        # Ascendancy-aware stat selection: ALL caster classes scale off
+        # m_atk; physical classes scale off p_atk. Before ascension the
+        # class is wizard/fighter; after ascension it becomes sorcerer/
+        # bishop/necromancer/prophet (m_atk) or warlord/paladin/gladiator/
+        # dark_avenger/hawkeye/treasure_hunter (p_atk). Using only
+        # 'wizard' here left ascended casters equipping swords (2026-08-05).
+        # Authoritative class: prefer the REST-reported class (the local
+        # char_class can be stale on first connect before game_state).
+        try:
+            cd = self.rest.get(f'/api/characters/{self.char_id}')
+            rest_class = (cd or {}).get('class') or ''
+        except Exception:
+            rest_class = ''
+        cls = rest_class or getattr(self, 'char_class', '')
+        stat_idx = 1 if cls in CASTER_CLASSES else 0
+        cur_best = 0
+        for it in inv.get('equipped', []) or []:
+            st = WEAPON_CATALOG.get(it.get('itemName'))
+            if st:
+                cur_best = max(cur_best, st[stat_idx])
+        return stat_idx, cur_best
+
+    def _best_bag_weapon(self, inv, stat_idx, cur_best):
+        """Highest-stat level-legal bag weapon beating cur_best, else None."""
+        best, best_val = None, cur_best
+        for it in inv.get('bag', []) or []:
+            if (it.get('itemType') or '').lower() != 'weapon':
+                continue
+            st = WEAPON_CATALOG.get(it.get('itemName'))
+            if not st:
+                continue
+            if (self.level or 0) < st[2]:
+                continue  # level-gated
+            if st[stat_idx] > best_val:
+                best, best_val = it, st[stat_idx]
+        return best, best_val
+
     def _auto_equip_best_weapon(self):
         """Equip the highest-stat weapon from the bag by class stat (fighter/
         tank → p_atk, wizard → m_atk), respecting level requirements.
@@ -3373,38 +3444,8 @@ class CharacterAgent:
             inv = self.fetch_inventory()
             if not isinstance(inv, dict):
                 return None
-            # Ascendancy-aware stat selection: ALL caster classes scale off
-            # m_atk; physical classes scale off p_atk. Before ascension the
-            # class is wizard/fighter; after ascension it becomes sorcerer/
-            # bishop/necromancer/prophet (m_atk) or warlord/paladin/gladiator/
-            # dark_avenger/hawkeye/treasure_hunter (p_atk). Using only
-            # 'wizard' here left ascended casters equipping swords (2026-08-05).
-            # Authoritative class: prefer the REST-reported class (the local
-            # char_class can be stale on first connect before game_state).
-            try:
-                cd = self.rest.get(f'/api/characters/{self.char_id}')
-                rest_class = (cd or {}).get('class') or ''
-            except Exception:
-                rest_class = ''
-            cls = rest_class or getattr(self, 'char_class', '')
-            stat_idx = 1 if cls in CASTER_CLASSES else 0
-            cur_items = inv.get('equipped', []) or []
-            cur_best = 0
-            for it in cur_items:
-                st = WEAPON_CATALOG.get(it.get('itemName'))
-                if st:
-                    cur_best = max(cur_best, st[stat_idx])
-            best, best_val = None, cur_best
-            for it in inv.get('bag', []) or []:
-                if (it.get('itemType') or '').lower() != 'weapon':
-                    continue
-                st = WEAPON_CATALOG.get(it.get('itemName'))
-                if not st:
-                    continue
-                if (self.level or 0) < st[2]:
-                    continue  # level-gated
-                if st[stat_idx] > best_val:
-                    best, best_val = it, st[stat_idx]
+            stat_idx, cur_best = self._weapon_stat_index(inv)
+            best, best_val = self._best_bag_weapon(inv, stat_idx, cur_best)
             if best:
                 res = self.equip_item(best.get('id') or best.get('inventoryId'))
                 self.analytics.log(f"[{self.name}] Auto-equipped {best.get('itemName')} "
@@ -3617,6 +3658,39 @@ class CharacterAgent:
             self.analytics.log(f"[{self.name}] auto-buy gear failed: {e}")
             return 0
 
+    def _shop_weapon_candidate(self, inv, stat_key, budget):
+        """Best affordable main_hand shop item beating equipped stat."""
+        self.fetch_inventory()
+        cur_best = 0
+        for it in self.equipped_gear or []:
+            cur_best = max(cur_best, self._parse_stats(it).get(stat_key) or 0)
+        best_item, best_val = None, cur_best
+        for it in inv:
+            if (it.get('slot') or '') != 'main_hand':
+                continue
+            val = self._parse_stats(it).get(stat_key) or 0
+            if val <= best_val:
+                continue
+            price = it.get('buyPrice') or it.get('baseBuyPrice') or 0
+            if price <= 0 or price > budget:
+                continue
+            if (self.level or 0) < (it.get('levelRequired') or 0):
+                continue
+            best_item, best_val = it, val
+        return best_item, best_val, cur_best
+
+    def _buy_shop_weapon(self, npc, best_item):
+        res = self.rest.post(f'/api/shop/{npc}/buy', {
+            'characterId': self.char_id,
+            'itemId': best_item.get('itemId'),
+            'quantity': 1})
+        if not (isinstance(res, dict) and res.get('status') == 'ok'):
+            return False
+        self.gold = max(0, (self.gold or 0) - (best_item.get('buyPrice') or 0))
+        self.fetch_inventory()
+        self._equip_bag_item_by_name(best_item.get('name'))
+        return True
+
     def _auto_buy_best_weapon(self, shop_npc_id=None, budget_pct=0.4):
         """Buy the best affordable weapon for the character's class.
 
@@ -3632,7 +3706,6 @@ class CharacterAgent:
             inv = self.fetch_shop_inventory(npc)
             if not inv:
                 return 0
-            CASTER = CASTER_CLASSES
             # Authoritative class: prefer REST (local char_class can be stale
             # before game_state — same fix as _auto_equip_best_weapon).
             try:
@@ -3640,39 +3713,16 @@ class CharacterAgent:
                 rest_class = (cd or {}).get('class') or ''
             except Exception:
                 rest_class = ''
-            is_caster = (rest_class or getattr(self, 'char_class', '')) in CASTER
+            is_caster = (rest_class or getattr(self, 'char_class', '')) in CASTER_CLASSES
             stat_key = 'm_atk' if is_caster else 'p_atk'
-            self.fetch_inventory()
-            cur_best = 0
-            for it in self.equipped_gear or []:
-                cur_best = max(cur_best, self._parse_stats(it).get(stat_key) or 0)
             budget = int((self.gold or 0) * budget_pct)
-            best_item, best_val = None, cur_best
-            for it in inv:
-                if (it.get('slot') or '') != 'main_hand':
-                    continue
-                val = self._parse_stats(it).get(stat_key) or 0
-                if val <= best_val:
-                    continue
-                price = it.get('buyPrice') or it.get('baseBuyPrice') or 0
-                if price <= 0 or price > budget:
-                    continue
-                if (self.level or 0) < (it.get('levelRequired') or 0):
-                    continue
-                best_item, best_val = it, val
+            best_item, best_val, cur_best = self._shop_weapon_candidate(inv, stat_key, budget)
             if best_item is None:
                 return 0
-            res = self.rest.post(f'/api/shop/{npc}/buy', {
-                'characterId': self.char_id,
-                'itemId': best_item.get('itemId'),
-                'quantity': 1})
-            if not (isinstance(res, dict) and res.get('status') == 'ok'):
+            if not self._buy_shop_weapon(npc, best_item):
                 return 0
-            self.gold = max(0, (self.gold or 0) - (best_item.get('buyPrice') or 0))
             self.analytics.log(f"[{self.name}] 🛒 Bought weapon {best_item.get('name')} "
                                f"({stat_key}={best_val}) — was {cur_best}")
-            self.fetch_inventory()
-            self._equip_bag_item_by_name(best_item.get('name'))
             return 1
         except Exception as e:
             self.analytics.log(f"[{self.name}] auto-buy weapon failed: {e}")
@@ -3933,42 +3983,53 @@ class CharacterAgent:
             'quantity': quantity })
 
     
+    def _junk_gate(self, item):
+        """True when the item is vendor junk to sell."""
+        name = item.get('itemName', '').lower()
+        item_type = item.get('itemType', '').lower()
+        slot = item.get('slot', '')
+        if item.get('isEquipped') or slot in GEAR_SLOTS:
+            return False
+        if item_type == 'material':
+            # Crafting materials are the crafting economy (Mithril Alloy,
+            # Magical Dust, Magic/Dark Crystal, Leather, Reinforced Bone...).
+            # Never sell them as junk — dagger/gear recipes need them.
+            return False
+        is_junk = item_type in JUNK_TYPES
+        if not is_junk:
+            for kw in VENDOR_TRASH_KEYWORDS:
+                if kw in name:
+                    is_junk = True
+                if not is_junk:
+                    continue
+        return is_junk
+
+    def _sell_one_junk(self, item, npc_id):
+        """Qty sold for one junk item (slot sell, then inventory-id sell)."""
+        slot = item.get('slot', '')
+        qty = item.get('quantity', 1)
+        result = self.sell_item(npc_id, slot, qty)
+        if isinstance(result, dict) and result.get('status') == 'ok':
+            return qty
+        inv_id = item.get('id', item.get('inventoryId'))
+        if inv_id:
+            result2 = self.rest.post(f'''/api/shop/{npc_id}/sell''', {
+                'characterId': self.char_id,
+                'inventorySlot': str(inv_id),
+                'quantity': qty })
+            if isinstance(result2, dict) and result2.get('status') == 'ok':
+                return qty
+        return 0
+
     def auto_sell_junk(self, npc_id=None):
         '''Sell vendor trash items. Returns count sold.'''
         if not self.inventory:
             self.fetch_inventory()
         sold = 0
         for item in self.inventory:
-            name = item.get('itemName', '').lower()
-            item_type = item.get('itemType', '').lower()
-            slot = item.get('slot', '')
-            qty = item.get('quantity', 1)
-            if item.get('isEquipped') or slot in GEAR_SLOTS:
+            if not self._junk_gate(item):
                 continue
-            if item_type == 'material':
-                # Crafting materials are the crafting economy (Mithril Alloy,
-                # Magical Dust, Magic/Dark Crystal, Leather, Reinforced Bone...).
-                # Never sell them as junk — dagger/gear recipes need them.
-                continue
-            is_junk = item_type in JUNK_TYPES
-            if not is_junk:
-                for kw in VENDOR_TRASH_KEYWORDS:
-                    if kw in name:
-                        is_junk = True
-                    if not is_junk:
-                        continue
-            result = self.sell_item(npc_id, slot, qty)
-            if isinstance(result, dict) and result.get('status') == 'ok':
-                sold += qty
-                continue
-            inv_id = item.get('id', item.get('inventoryId'))
-            if inv_id:
-                result2 = self.rest.post(f'''/api/shop/{npc_id}/sell''', {
-                    'characterId': self.char_id,
-                    'inventorySlot': str(inv_id),
-                    'quantity': qty })
-                if isinstance(result2, dict) and result2.get('status') == 'ok':
-                    sold += qty
+            sold += self._sell_one_junk(item, npc_id)
             if sold > 0:
                 self.fetch_inventory()
         return sold
