@@ -117,23 +117,26 @@ def _status_armor_stats(equipped_slots):
     return armor_stats
 
 
+_ARMOR_SET_RULES = [
+    (('apprentice',), 'Apprentice'),
+    (('silk',), 'Silk'),
+    (('mithril', 'robe'), 'Mithril Robe'),
+    (('hardened',), 'Hardened'),
+    (('manticore',), 'Manticore'),
+    (('steel',), 'Steel'),
+    (('brigandine',), 'Brigandine'),
+    (('chain mail',), 'Chain Mail'),
+    (('chain',), 'Chain Mail'),
+    (('leather',), 'Leather'),
+]
+
+
 def _status_armor_set_name(body_name):
     low = body_name.lower()
     # Order preserved from the original if/elif chain.
-    if 'apprentice' in low:
-        return 'Apprentice'
-    if 'silk' in low:
-        return 'Silk'
-    if 'mithril' in low and 'robe' in low:
-        return 'Mithril Robe'
-    for needle, label in [('hardened', 'Hardened'), ('manticore', 'Manticore'),
-                          ('steel', 'Steel'), ('brigandine', 'Brigandine')]:
-        if needle in low:
+    for needles, label in _ARMOR_SET_RULES:
+        if all(n in low for n in needles):
             return label
-    if 'chain mail' in low or 'chain' in low:
-        return 'Chain Mail'
-    if 'leather' in low:
-        return 'Leather'
     # Extracted from a nested conditional expression (GitRoll MAJOR):
     # the fallback first-word-or-'Mixed' logic as its own statement.
     return body_name.split(' ')[0] if body_name else 'Mixed'
