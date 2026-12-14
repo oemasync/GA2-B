@@ -5,11 +5,12 @@ Connects all chars, forms party, enables manual combat AI, manages reseeds.
 Supervised by gr2-brain.py.
 """
 import sys
+
 sys.stdout.reconfigure(line_buffering=True)
 import asyncio
 import os
-import time
 import signal
+import time
 
 # Portable import: try the daemon's own directory first, then canonical
 # deployment paths (repo layout = same dir; live box = /home/hindsight).

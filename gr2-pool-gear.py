@@ -11,12 +11,15 @@ failures). Flow:
   2. BuffBot withdraws, buys Arcane Staff (itemId 87) + Steel armor set,
      equips everything.
 Run with supervisor STOPPED (no slot contention)."""
-import sys, time, asyncio
+import asyncio
+import sys
+import time
+
 sys.path.insert(0, '/home/hindsight/GA2-B')
 sys.path.insert(0, '/home/hindsight/.hermes/scripts')
 
-from ga_rest import RestClient
 from ga_config import ACCOUNT_EMAIL, ACCOUNT_PASSWORD
+from ga_rest import RestClient
 from grimeage_agent import CHARACTERS
 
 ZONES = {1069: 53, 1070: 64188, 1071: 64188}

@@ -8,13 +8,14 @@ gr2-autofarm-supervisor.service too: if systemd shows it dead, that's an
 alert (the service has Restart=always, so this only fires if systemd itself
 gave up or the unit was stopped).
 """
-import sys, subprocess
+import subprocess
+import sys
 
 sys.path.insert(0, '/home/hindsight/GA2-B')
 sys.path.insert(0, '/home/hindsight/.hermes/scripts')
 
-from ga_rest import RestClient
 from ga_config import ACCOUNT_EMAIL, ACCOUNT_PASSWORD
+from ga_rest import RestClient
 
 # Per-char safe zones (mirror of gr2-autofarm-supervisor CHAR_ZONE):
 # BuffBot (Lv21 sorcerer) -> zone 53 (Windmill Plains South, Lv20-22)
