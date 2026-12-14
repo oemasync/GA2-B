@@ -326,6 +326,40 @@ async def _travel_hop_wait(rest, cid, hop, max_s):
     return False
 
 
+async def _travel_hop_loop(a, rest, cid, path, max_s):
+    """Drive each hop until arrival; returns (ok, msg) on timeout, else None."""
+    for hop_idx in range(1, len(path)):
+        hop = path[hop_idx]
+        a.travel_complete.clear()
+        await a.ws_send('start_travel', {'path': [hop]})
+        if not await _travel_hop_wait(rest, cid, hop, max_s):
+            c = rest_state(rest, cid)
+            return False, f'travel-timeout-still-{c.get("zone") if c else "?"}'
+    return None
+
+
+def _travel_arrival(rest, cid, target):
+    """(ok, msg) once the hop loop finishes."""
+    c = rest_state(rest, cid)
+    if c and c.get('zone') == target:
+        return True, f'arrived-{target}'
+    return False, f'travel-failed-{c.get("zone") if c else "?"}'
+
+
+async def _travel_agent_hops(a, rest, cid, target, max_s):
+    """Prepare, hop, and report arrival for a connected agent."""
+    if a.current_zone_id == target:
+        return True, f'already-in-{target}'
+    await _travel_prepare_agent(a)
+    path = _travel_build_path(a, target)
+    # Travel hop-by-hop; the server rejects non-adjacent single hops.
+    a.combat_state = 'TRAVELING'
+    timed_out = await _travel_hop_loop(a, rest, cid, path, max_s)
+    if timed_out is not None:
+        return timed_out
+    return _travel_arrival(rest, cid, target)
+
+
 async def travel_to_zone(rest, cid, cfg, target=PARTY_ZONE, max_s=25):
     """Travel a LIVE char to a zone. Assumes a WS slot is free.
 
@@ -346,23 +380,7 @@ async def travel_to_zone(rest, cid, cfg, target=PARTY_ZONE, max_s=25):
     if a is None:
         return False, 'connect-failed'
     try:
-        if a.current_zone_id == target:
-            return True, f'already-in-{target}'
-        await _travel_prepare_agent(a)
-        path = _travel_build_path(a, target)
-        # Travel hop-by-hop; the server rejects non-adjacent single hops.
-        a.combat_state = 'TRAVELING'
-        for hop_idx in range(1, len(path)):
-            hop = path[hop_idx]
-            a.travel_complete.clear()
-            await a.ws_send('start_travel', {'path': [hop]})
-            if not await _travel_hop_wait(rest, cid, hop, max_s):
-                c = rest_state(rest, cid)
-                return False, f'travel-timeout-still-{c.get("zone") if c else "?"}'
-        c = rest_state(rest, cid)
-        if c and c.get('zone') == target:
-            return True, f'arrived-{target}'
-        return False, f'travel-failed-{c.get("zone") if c else "?"}'
+        return await _travel_agent_hops(a, rest, cid, target, max_s)
     finally:
         await a.disconnect()
 
