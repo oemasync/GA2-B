@@ -1050,9 +1050,7 @@ def _skill_rotation(state, chars):
     # ══════════════════════════════════════════════
 
 
-def _boss_ascend_bags(state, chars):
-    # 6. BOSS & RAID TRACKING
-    # ══════════════════════════════════════════════
+def _boss_banner(state):
     state.log("")
     state.log("═" * 50)
     state.log("BOSSES & RAIDS")
@@ -1062,100 +1060,107 @@ def _boss_ascend_bags(state, chars):
     state.log("  Vaeldris the Ruinbound → Mithril Stiletto (54 P.Atk, 12%)")
     state.log("  Need to form a party manually for raid bosses (auto-farm breaks in party)")
 
-    # ══════════════════════════════════════════════
-    # 7. ASCENDANCY CHECK (Lv20+)
-    # ══════════════════════════════════════════════
+
+def _ascend_char(state, c):
+    cid = c['id']
+    name = c['name']
+    lv = c['level']
+    cls = c.get('class', '?')
+    if lv < 20:
+        state.log(f"  {name} Lv{lv} — needs {20 - lv} more levels")
+        return
+    state.log(f"  ⬆️ {name} Lv{lv} {cls} — eligible for ascendancy!")
+    try:
+        options = api_get(f'/api/ascendancy/options?characterId={cid}', state.token)
+        state.log(f"     Options: {json.dumps(options)[:300]}")
+        # Auto-ascend to the recommended path. The client's ascend call
+        # takes {characterId, ascendedClass} (class slug), NOT an
+        # ascendancyId — the old field silently no-op'd (2026-08-04,
+        # verified against the game client threatmeter chunk).
+        if isinstance(options, list) and options:
+            best = options[0]
+            desired = ASCEND_PREF.get(cid, ASCEND_PREF.get('default', ''))
+            chosen = next((o for o in options if o.get('ascendedClass') == desired), best)
+            acls = chosen.get('ascendedClass')
+            aname = chosen.get('ascendedClass', '?')
+            state.log(f"     Ascending to {aname}...")
+            result = api_post('/api/ascendancy/ascend',
+                              {"characterId": cid, "ascendedClass": acls}, state.token)
+            state.log(f"     → {json.dumps(result)[:200]}")
+    except urllib.request.HTTPError as e:
+        body = e.read().decode()[:100]
+        state.log(f"     → {e.code}: {body}")
+
+
+def _ascendancy_checks(state, chars):
     state.log("")
     state.log("═" * 50)
     state.log("ASCENDANCY")
     state.log("─" * 50)
-
     for c in chars:
-        cid = c['id']
-        name = c['name']
-        lv = c['level']
-        cls = c.get('class', '?')
-        if lv >= 20:
-            state.log(f"  ⬆️ {name} Lv{lv} {cls} — eligible for ascendancy!")
-            try:
-                options = api_get(f'/api/ascendancy/options?characterId={cid}', state.token)
-                state.log(f"     Options: {json.dumps(options)[:300]}")
-                # Auto-ascend to the recommended path. The client's ascend call
-                # takes {characterId, ascendedClass} (class slug), NOT an
-                # ascendancyId — the old field silently no-op'd (2026-08-04,
-                # verified against the game client threatmeter chunk).
-                if isinstance(options, list) and options:
-                    best = options[0]
-                    # Prefer a role-aligned class when it exists
-                    desired = ASCEND_PREF.get(cid, ASCEND_PREF.get('default', ''))
-                    chosen = next((o for o in options if o.get('ascendedClass') == desired),
-                                  best)
-                    acls = chosen.get('ascendedClass')
-                    aname = chosen.get('ascendedClass', '?')
-                    state.log(f"     Ascending to {aname}...")
-                    result = api_post('/api/ascendancy/ascend',
-                                      {"characterId": cid, "ascendedClass": acls}, state.token)
-                    state.log(f"     → {json.dumps(result)[:200]}")
-            except urllib.request.HTTPError as e:
-                body = e.read().decode()[:100]
-                state.log(f"     → {e.code}: {body}")
-        else:
-            state.log(f"  {name} Lv{lv} — needs {20-lv} more levels")
+        _ascend_char(state, c)
 
-    # ══════════════════════════════════════════════
-    # 8. BAG MANAGEMENT
-    # ══════════════════════════════════════════════
+
+def _bag_duplicates(bag):
+    dupes = {}
+    for item in bag:
+        iname = item.get('itemName', '?')
+        islot = item.get('itemSlot', '?')
+        qty = item.get('quantity', 1)
+        if qty > 1 and islot not in ['potion', 'scroll']:
+            dupes[iname] = dupes.get(iname, 0) + qty
+        elif qty == 1:
+            key = f"{iname}_{islot}"
+            dupes[key] = dupes.get(key, 0) + 1
+    return dupes
+
+
+def _bag_sell_duplicate(state, cid, bag, item_name, count):
+    sell_count = count - 1  # Keep 1
+    state.log(f"     💰 {sell_count}× duplicate {item_name} — could sell")
+    for item in bag:
+        base_name = item.get('itemName', '?')
+        qty = item.get('quantity', 1)
+        if base_name == item_name.replace(f'_{item.get("itemSlot", "?")}', '') and qty > 1:
+            try:
+                slot = item.get('equippedSlot', 'bag')
+                result = api_post('/api/shop/8/sell',
+                    {"characterId": cid, "inventorySlot": slot, "quantity": qty - 1},
+                    state.token)
+                state.log(f"       Sold {qty - 1}× to NPC: {json.dumps(result)[:100]}")
+            except Exception:
+                pass
+            break
+
+
+def _bag_char(state, c):
+    cid = c['id']
+    name = c['name']
+    bag = c.get('_inv', {}).get('bag', [])
+    if len(bag) > 15:
+        state.log(f"  📦 {name}: {len(bag)} items in bag (getting full)")
+        for item_name, count in _bag_duplicates(bag).items():
+            if count > 1:
+                _bag_sell_duplicate(state, cid, bag, item_name, count)
+    else:
+        state.log(f"  ✅ {name}: {len(bag)} items in bag (room available)")
+
+
+def _bag_management(state, chars):
     state.log("")
     state.log("═" * 50)
     state.log("BAG MANAGEMENT")
     state.log("─" * 50)
-
     for c in chars:
-        cid = c['id']
-        name = c['name']
-        bag = c.get('_inv', {}).get('bag', [])
-        equipped = c.get('_equipped', {})
+        _bag_char(state, c)
 
-        if len(bag) > 15:
-            state.log(f"  📦 {name}: {len(bag)} items in bag (getting full)")
-            # Find duplicates worth selling
-            dupes = {}
-            for item in bag:
-                iname = item.get('itemName', '?')
-                islot = item.get('itemSlot', '?')
-                qty = item.get('quantity', 1)
-                if qty > 1 and islot not in ['potion', 'scroll']:
-                    dupes[iname] = dupes.get(iname, 0) + qty
-                elif qty == 1:
-                    # Single items — check if we already have one equipped or in another slot
-                    key = f"{iname}_{islot}"
-                    dupes[key] = dupes.get(key, 0) + 1
 
-            for item_name, count in dupes.items():
-                if count > 1:
-                    sell_count = count - 1  # Keep 1
-                    state.log(f"     💰 {sell_count}× duplicate {item_name} — could sell")
-                    # Find the actual item to sell
-                    for item in bag:
-                        base_name = item.get('itemName', '?')
-                        qty = item.get('quantity', 1)
-                        if base_name == item_name.replace(f'_{item.get("itemSlot", "?")}', '') and qty > 1:
-                            # Try to sell to NPC
-                            try:
-                                slot = item.get('equippedSlot', 'bag')
-                                result = api_post('/api/shop/8/sell',
-                                    {"characterId": cid, "inventorySlot": slot, "quantity": qty - 1},
-                                    state.token)
-                                state.log(f"       Sold {qty-1}× to NPC: {json.dumps(result)[:100]}")
-                            except Exception:
-                                pass
-                            break
-        else:
-            state.log(f"  ✅ {name}: {len(bag)} items in bag (room available)")
-
+def _boss_ascend_bags(state, chars):
+    _boss_banner(state)
+    _ascendancy_checks(state, chars)
+    _bag_management(state, chars)
     state.log("")
     state.log("═" * 50)
-
 
 
 async def main():
