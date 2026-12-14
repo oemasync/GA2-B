@@ -1511,86 +1511,67 @@ class CharacterAgent:
         self._pending_skill_sid = None
         self._pending_skill_time = 0
 
+    def _rest_pass_blocked(self):
+        """True when the 8s rest-rejection backoff applies (past grace)."""
+        if getattr(self, '_rest_blocked_until', 0) <= time.time():
+            return False
+        # During the emergency grace period (after force-exit), skip the
+        # backoff so we can retry rest immediately.
+        return getattr(self, '_emergency_rest_until', 0) <= time.time()
+
+    def _rest_below_gate(self, hp_pct, mp_pct):
+        """True when HP/MP is above the rest gate (no rest needed)."""
+        if self.monsters:
+            # Mid-combat: only HP threshold + critical-MP emergency matter.
+            emergency_mp = self.rest_mp_threshold * 0.5
+            return hp_pct >= self.rest_hp_threshold and mp_pct >= emergency_mp
+        # Idle: higher thresholds so chars arrive combat-ready.
+        idle_hp = self.rest_hp_target * 0.8
+        idle_mp = self.rest_mp_target * 0.8
+        return hp_pct >= idle_hp and mp_pct >= idle_mp
+
+    def _rest_effective_thresholds(self):
+        if not self.monsters:
+            return self.rest_hp_target * 0.8, self.rest_mp_target * 0.8
+        return self.rest_hp_threshold, self.rest_mp_threshold
+
+    async def _rest_send_simple(self):
+        """Simple-path rest send (stop attack first, grace, then rest)."""
+        self._last_rest_attempt = time.time()
+        if self._target_attack_initiated:
+            await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
+            self._target_attack_initiated = False
+            await asyncio.sleep(0.3)
+        self._emergency_rest_until = time.time() + 15.0
+        await self.ws_send(MSG_COMBAT_REST, {})
+        self.is_resting = True
+        self._hp_at_rest_start = self.hp  # Track HP for damage detection
+        self._rest_start_time = time.time()  # Track duration for timeout
+        self.combat_state = 'RESTING'
+
     async def _check_rest_needed(self) -> bool:
         """Rest if HP/MP too low. Returns True if resting.
         Stops auto-attack first so we can rest (can't rest while in combat)."""
         hp_pct = self.hp / max(self.max_hp, 1)
         mp_pct = self.mp / max(self.max_mp, 1)
-
         if self.is_resting:
             return await self._rest_tick(hp_pct, mp_pct)
         if self.is_in_combat:
             return await self._force_exit_and_rest(hp_pct, mp_pct)
-        # Don't retry rest too soon after a "cannot rest while in combat" rejection
-        if getattr(self, '_rest_blocked_until', 0) > time.time():
-            # During the emergency grace period (after force-exit), skip the backoff
-            # so we can retry rest immediately. The force-exit cleared local combat
-            # state but the server rejected rest — another try after the server
-            # processes the stop_attack should succeed.
-            if getattr(self, '_emergency_rest_until', 0) <= time.time():
-                return False
-
-        # Don't rest mid-combat unless below rest threshold
-        # The role handlers call _check_rest_needed before checking monsters,
-        # so without this guard chars try to rest while monsters are alive,
-        # get rejected with "cannot rest while in combat", cycle error+backoff.
-        # When monsters are cleared, _combat_tick handles rest at line 1339.
-        if self.monsters:
-            # When monsters are alive, low MP is normally fine for HP-based classes,
-            # but if MP is critically low (below half of rest_mp_threshold), the
-            # character can't cast skills — only auto-attack. Force rest to recover
-            # MP so skills become available again.
-            emergency_mp = self.rest_mp_threshold * 0.5
-            if hp_pct >= self.rest_hp_threshold and mp_pct >= emergency_mp:
-                return False
-        else:
-            # No monsters: use a higher threshold to ensure combat-readiness.
-            # When returning from travel at low HP, the rest_hp_threshold (0.25)
-            # is too low — characters arrive at 30% HP, 30% > 25% means rest is
-            # skipped, and with no monsters they sit IDLE until passive regen
-            # slowly brings HP up. Use rest_hp_target * 0.8 as the effective
-            # rest threshold when idle — ensures characters are combat-ready
-            # when monsters arrive.
-            idle_hp_threshold = self.rest_hp_target * 0.8
-            idle_mp_threshold = self.rest_mp_target * 0.8
-            if hp_pct >= idle_hp_threshold and mp_pct >= idle_mp_threshold:
-                return False
+        # Don't retry rest too soon after a "cannot rest while in combat"
+        # rejection (skipped during emergency grace — see _rest_pass_blocked).
+        if self._rest_pass_blocked():
+            return False
+        # Don't rest mid-combat unless below rest threshold.
+        if self._rest_below_gate(hp_pct, mp_pct):
+            return False
         # Rate-limit rest retries: minimum 2s between attempts.
-        # After force-exit (stale combat state cleared locally), the server
-        # may still consider the character in combat. A 200ms retry storm
-        # produces 25+ rest rejections in 5s (all wasted). A 2s interval
-        # gives the server time to process combat exit before accepting rest.
         if time.time() - getattr(self, '_last_rest_attempt', 0) < 2.0:
             return False
-
-        # When no monsters, use idle thresholds for rest initiation.
-        # Default to normal thresholds for the monsters case.
-        effective_hp_threshold = self.rest_hp_threshold
-        effective_mp_threshold = self.rest_mp_threshold
-        if not self.monsters:
-            effective_hp_threshold = self.rest_hp_target * 0.8
-            effective_mp_threshold = self.rest_mp_target * 0.8
-
-        if hp_pct < effective_hp_threshold or mp_pct < effective_mp_threshold:
+        eff_hp, eff_mp = self._rest_effective_thresholds()
+        if hp_pct < eff_hp or mp_pct < eff_mp:
             if not self.is_resting:
-                # Record attempt time for rate-limiting
-                self._last_rest_attempt = time.time()
-                # Stop auto-attack first (can't rest while in combat)
-                if self._target_attack_initiated:
-                    await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
-                    self._target_attack_initiated = False
-                    await asyncio.sleep(0.3)
-                # Set emergency grace before sending rest — if the server rejects
-                # with "not resting", the error handler will skip tracking the
-                # error (expected rejection while server combat timer expires).
-                # Without this, every rejected rest from the simple path adds to
-                # the error count and sets a backoff.
-                self._emergency_rest_until = time.time() + 15.0
-                await self.ws_send(MSG_COMBAT_REST, {})
-                self.is_resting = True
-                self._hp_at_rest_start = self.hp  # Track HP for damage detection
-                self._rest_start_time = time.time()  # Track duration for timeout
-                self.combat_state = 'RESTING'
+                await self._rest_send_simple()
             return True
         return False
 
