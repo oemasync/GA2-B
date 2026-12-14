@@ -208,7 +208,7 @@ class AgentCoordinator:
         # 1. Disable combat on all chars first
         for cid, agent in self.chars.items():
             if agent.combat_enabled:
-                await agent.disable_combat()
+                agent.disable_combat()
 
         # 2. Disband party: lets leave on all chars
         sorted_ids = sorted(self.chars.keys())
@@ -719,7 +719,7 @@ class AgentCoordinator:
             targets = [char_id] if char_id else list(self.chars.keys())
             for cid in targets:
                 if cid in self.chars:
-                    await self.chars[cid].disable_combat()
+                    self.chars[cid].disable_combat()
             if not char_id:
                 self.combat_enabled = False
 
