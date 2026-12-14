@@ -2210,6 +2210,65 @@ class CharacterAgent:
         self._last_seed_time = time.time() + 30
         return True
 
+    def _surf_candidates(self, zones_info, reachable, now):
+        """Scored (+(-score, zid, name)) surf candidates from reachable zones."""
+        candidates = []
+        for zid in reachable:
+            if zid in self._zone_travel_blacklist:
+                continue  # Skip zones that failed travel
+            # Skip the zone we're ACTUALLY standing in — current_zone_id may
+            # be fresher than `current` (stale WS event), and surfing to your
+            # own zone is a no-op that loops forever.
+            if zid == self.current_zone_id:
+                continue
+            info = zones_info.get(zid)
+            if not info or info.get('type') != 'hunting_ground':
+                continue
+            within_level = info['level_min'] <= self.level <= info['level_max']
+            global_prod = CharacterAgent._global_zone_productivity.get(zid, 0)
+            prod_active = (global_prod > 0 and now - global_prod < 300)
+            slightly_above = (self.level > info['level_max'] and
+                              self.level - info['level_max'] <= 5 and
+                              prod_active)
+            if not within_level and not slightly_above:
+                continue
+            last_ok = self._zone_last_productive.get(zid, 0)
+            recency_score = 50 if (last_ok > 0 and now - last_ok < 300) else 0
+            if prod_active:
+                recency_score += 200  # Strong bonus for globally active zones
+            if slightly_above:
+                recency_score -= 20 * (self.level - info['level_max'])
+            if zid in self._surf_visited:
+                recency_score -= 100  # Penalize
+            candidates.append((-recency_score, zid, info['name']))
+        return candidates
+
+    def _better_zone_candidates(self, zones_info, current, directly_reachable, now):
+        """Scored better-zone candidates (level fit + productivity bonus)."""
+        current_min = zones_info.get(current, {}).get('level_min', 1)
+        candidates = []
+        for zid, info in zones_info.items():
+            if zid == current or info.get('type') != 'hunting_ground':
+                continue
+            if zid not in directly_reachable:
+                continue
+            last_prod = CharacterAgent._global_zone_productivity.get(zid, 0)
+            prod_bonus = 500 if (last_prod > 0 and now - last_prod < 300) else 0
+            within_level = info['level_min'] <= self.level <= info['level_max']
+            slightly_above = (self.level > info['level_max'] and
+                              self.level - info['level_max'] <= 5 and
+                              prod_bonus > 0)
+            if not within_level and not slightly_above:
+                continue
+            if within_level:
+                score = (self.level - info['level_min']) + (info['level_max'] - self.level)
+                score -= (info['level_min'] - current_min) * 2
+                candidates.append((score - prod_bonus, zid, info['name']))
+            else:
+                score = 50 + (self.level - info['level_max']) * 10
+                candidates.append((score - prod_bonus, zid, info['name']))
+        return candidates
+
     def _surf_to_next_zone(self):
         """Cycle through reachable hunting zones to find one with activity.
         Instead of upgrading to a 'better' zone, visits all directly-connected
@@ -2220,72 +2279,23 @@ class CharacterAgent:
             map_data = self.rest.get(PATH_WORLD_MAP)
             if not isinstance(map_data, dict) or not map_data.get('zones'):
                 return
-
             zones_info = self._zones_info_from_map(map_data)
             reachable = self._reachable_from(map_data.get('connections', []), current)
-
-            # Filter to hunting grounds suitable for our level
-            # ENHANCED: Allow up to 5 levels above max if zone has recent global activity
-            candidates = []
-            now = time.time()
-            for zid in reachable:
-                if zid in self._zone_travel_blacklist:
-                    continue  # Skip zones that failed travel
-                # Skip the zone we're ACTUALLY standing in — current_zone_id may
-                # be fresher than `current` (stale WS event), and surfing to your
-                # own zone is a no-op that loops forever.
-                if zid == self.current_zone_id:
-                    continue
-                info = zones_info.get(zid)
-                if not info:
-                    continue
-                if info.get('type') != 'hunting_ground':
-                    continue
-                # Level check: strict within range, OR up to 5 above max if productive
-                within_level = info['level_min'] <= self.level <= info['level_max']
-                global_prod = CharacterAgent._global_zone_productivity.get(zid, 0)
-                prod_active = (global_prod > 0 and now - global_prod < 300)
-                slightly_above = (self.level > info['level_max'] and
-                                  self.level - info['level_max'] <= 5 and
-                                  prod_active)
-                if not within_level and not slightly_above:
-                    continue
-                # Score: prefer zones that were productive recently
-                last_ok = self._zone_last_productive.get(zid, 0)
-                recency_score = 0
-                if last_ok > 0 and now - last_ok < 300:
-                    recency_score = 50  # Was productive within 5 min
-                # Global productivity bonus — prefer zones active from any char
-                if prod_active:
-                    recency_score += 200  # Strong bonus for globally active zones
-                # Penalty if above level range
-                if slightly_above:
-                    recency_score -= 20 * (self.level - info['level_max'])
-                # Skip zones already visited in this surf cycle
-                if zid in self._surf_visited:
-                    recency_score -= 100  # Penalize
-                candidates.append((-recency_score, zid, info['name']))
-
+            candidates = self._surf_candidates(zones_info, reachable, time.time())
             if not candidates:
                 self._surf_escape(f"[{self.name}] No alternative hunting zones reachable — trying zone 149 (Gludios hub)...", require_not_current=False)
                 return
-
             candidates.sort()
             best_id = candidates[0][1]
             best_name = candidates[0][2]
-
-            # Exhaustion check: if the best candidate has been visited this
-            # surf cycle AND has zero global productivity (or stale >300s),
-            # all available zones are dead — escape to town to re-evaluate.
-            # Prevents infinite cycling when only one candidate exists and
-            # it's also a dead zone (e.g., ShieldBot: 52715 → 52844 only).
+            # Exhaustion check: best candidate visited this cycle AND stale
+            # globally → all zones dead — escape to town to re-evaluate.
             best_visited = best_id in self._surf_visited
             global_prod = CharacterAgent._global_zone_productivity.get(best_id, 0)
             best_stale = (global_prod == 0 or time.time() - global_prod > 300)
             if best_visited and best_stale:
                 self._surf_escape(f"[{self.name}] Best candidate {best_id} unproductive — trying zone 149 (Gludios hub)...")
                 return
-
             self.analytics.log(f"[{self.name}] Surfing to {best_id} ({best_name})")
             self._surf_visited.add(self._hunting_zone_id)
             self._hunting_zone_id = best_id
@@ -2305,59 +2315,18 @@ class CharacterAgent:
             map_data = self.rest.get(PATH_WORLD_MAP)
             if not isinstance(map_data, dict) or not map_data.get('zones'):
                 return
-
             zones_info = self._zones_info_from_map(map_data)
-
-            current_info = zones_info.get(current, {})
-            current_min = current_info.get('level_min', 1)
-
             directly_reachable = self._reachable_from(map_data.get('connections', []), current)
-
-            # Find candidates: hunting grounds, not current zone, covers level
-            # ENHANCED: Also allow zones up to 5 levels below char if productive
-            now = time.time()
-            candidates = []
-            for zid, info in zones_info.items():
-                if zid == current:
-                    continue
-                if info.get('type') != 'hunting_ground':
-                    continue
-                # Productivity bonus from global tracking
-                last_prod = CharacterAgent._global_zone_productivity.get(zid, 0)
-                prod_bonus = 500 if (last_prod > 0 and now - last_prod < 300) else 0
-                within_level = info['level_min'] <= self.level <= info['level_max']
-                slightly_above = (self.level > info['level_max'] and
-                                  self.level - info['level_max'] <= 5 and
-                                  prod_bonus > 0)
-                if not within_level and not slightly_above:
-                    continue
-                # CRITICAL: Server only supports single-hop travel.
-                # Only consider zones directly reachable from current zone.
-                if zid not in directly_reachable:
-                    continue
-                if within_level:
-                    # Prefer zones with higher level minimum (progression upward)
-                    # Score: closeness to mid-level range
-                    score = (self.level - info['level_min']) + (info['level_max'] - self.level)
-                    # Bonus for higher min level (graduating upward)
-                    score -= (info['level_min'] - current_min) * 2
-                    candidates.append((score - prod_bonus, zid, info['name']))
-                elif slightly_above:
-                    # Allow up to 5 levels above if productive
-                    over_level = self.level - info['level_max']
-                    score = 50 + over_level * 10
-                    candidates.append((score - prod_bonus, zid, info['name']))
-
+            candidates = self._better_zone_candidates(
+                zones_info, current, directly_reachable, time.time())
             if not candidates:
                 self.analytics.log(f"[{self.name}] No alternative hunting zones for Lv{self.level}")
                 self._failed_seed_count = 0  # Reset so we don't spam API
                 return
-
             candidates.sort()
             best_id = candidates[0][1]
             best_name = candidates[0][2]
             self.analytics.log(f"[{self.name}] Better zone found: {best_id} ({best_name})")
-
             # Update hunting zone — combat tick will handle travel via _travel_to_hunting_zone()
             self._hunting_zone_id = best_id
             self._failed_seed_count = 0
