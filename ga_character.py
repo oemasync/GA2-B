@@ -3612,29 +3612,12 @@ class CharacterAgent:
                 slot = it.get('slot')
                 if slot not in slot_order:
                     continue
-                # Parse stats (statsJson is a JSON string, e.g. {"p_def": 37})
-                stats = {}
-                raw_stats = it.get('statsJson') or it.get('stats') or {}
-                if isinstance(raw_stats, str):
-                    try:
-                        stats = json.loads(raw_stats)
-                    except Exception:
-                        stats = {}
-                elif isinstance(raw_stats, dict):
-                    stats = raw_stats
+                stats = self._parse_stats(it)
                 it_pdef = stats.get('p_def') or stats.get('pDef') or 0
                 it_mdef = stats.get('m_def') or stats.get('mDef') or 0
                 cur = equipped.get(slot)
                 if cur:
-                    cur_stats = {}
-                    cur_raw = cur.get('statsJson') or cur.get('stats') or {}
-                    if isinstance(cur_raw, str):
-                        try:
-                            cur_stats = json.loads(cur_raw)
-                        except Exception:
-                            cur_stats = {}
-                    elif isinstance(cur_raw, dict):
-                        cur_stats = cur_raw
+                    cur_stats = self._parse_stats(cur)
                     cur_pdef = cur_stats.get('p_def') or cur_stats.get('pDef') or 0
                     cur_mdef = cur_stats.get('m_def') or cur_stats.get('mDef') or 0
                     if it_pdef <= cur_pdef and it_mdef <= cur_mdef:
@@ -3691,31 +3674,13 @@ class CharacterAgent:
             self.fetch_inventory()
             cur_best = 0
             for it in self.equipped_gear or []:
-                stats = {}
-                raw = it.get('statsJson') or it.get('stats') or {}
-                if isinstance(raw, str):
-                    try:
-                        stats = json.loads(raw)
-                    except Exception:
-                        stats = {}
-                elif isinstance(raw, dict):
-                    stats = raw
-                cur_best = max(cur_best, stats.get(stat_key) or 0)
+                cur_best = max(cur_best, self._parse_stats(it).get(stat_key) or 0)
             budget = int((self.gold or 0) * budget_pct)
             best_item, best_val = None, cur_best
             for it in inv:
                 if (it.get('slot') or '') != 'main_hand':
                     continue
-                stats = {}
-                raw = it.get('statsJson') or it.get('stats') or {}
-                if isinstance(raw, str):
-                    try:
-                        stats = json.loads(raw)
-                    except Exception:
-                        stats = {}
-                elif isinstance(raw, dict):
-                    stats = raw
-                val = stats.get(stat_key) or 0
+                val = self._parse_stats(it).get(stat_key) or 0
                 if val <= best_val:
                     continue
                 price = it.get('buyPrice') or it.get('baseBuyPrice') or 0
