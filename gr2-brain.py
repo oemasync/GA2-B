@@ -930,6 +930,112 @@ def _party_quest(state, chars):
     # ══════════════════════════════════════════════
 
 
+# Optimal skill rotations per role (ShieldBot / HermesHeal / BuffBot).
+SKILL_ROTATIONS = {
+    "tank": [
+        {"skillId": 42118, "autoPriority": 1, "autoEnabled": True, "name": "Mortal Blow"},
+        {"skillId": 200,   "autoPriority": 2, "autoEnabled": True, "name": "Power Strike"},
+        {"skillId": 13285, "autoPriority": 3, "autoEnabled": True, "name": "Power Shot"},
+    ],
+    "healer": [
+        {"skillId": 67344, "autoPriority": 1, "autoEnabled": True, "name": "Battle Heal"},
+        {"skillId": 67493, "autoPriority": 2, "autoEnabled": True, "name": "Heal"},
+        {"skillId": 38310, "autoPriority": 3, "autoEnabled": True, "name": "Group Heal"},
+        {"skillId": 37042, "autoPriority": 4, "autoEnabled": True, "name": "Curse: Poison"},
+        {"skillId": 232,   "autoPriority": 5, "autoEnabled": True, "name": "Wind Strike"},
+    ],
+    "dps": [  # DoT > nuke > sustain (NO heal skills in rotation)
+        # Heal skills removed from DPS rotation: _dps_tick calls _heal_party_members
+        # directly for emergency self-heal (HP<25%). Having heal skills in the rotation
+        # adds no value for manual DPS since _use_best_skill skips heal-type skills.
+        {"skillId": 37042, "autoPriority": 1, "autoEnabled": True, "name": "Curse: Poison"},
+        {"skillId": 232,   "autoPriority": 2, "autoEnabled": True, "name": "Wind Strike"},
+    ],
+}
+
+# Role-to-character mapping from CHARACTERS config.
+CHAR_ROLE = {
+    1069: "dps",
+    1070: "healer",
+    1071: "tank",
+}
+
+
+def _skill_rotation_check(state, name, cfg, current_active, optimal):
+    """True if the current rotation already matches optimal."""
+    if len(current_active) < len(optimal):
+        state.log(f"  🔄 {name}: missing skills in rotation (has {len(current_active)}/{len(optimal)})")
+        return False
+    for opt in optimal:
+        found = next((s for s in current_active if s['skillId'] == opt['skillId']), None)
+        if not found:
+            state.log(f"  🔄 {name}: missing {opt['name']}")
+            return False
+        if found.get('autoPriority') != opt['autoPriority']:
+            state.log(f"  🔄 {name}: {opt['name']} priority {found.get('autoPriority')}→{opt['autoPriority']}")
+            return False
+    return True
+
+
+def _skill_gate_entry(skill_id, priority, auto_enabled, existing):
+    return {
+        "skillId": skill_id,
+        "autoPriority": priority,
+        "autoEnabled": auto_enabled,
+        "gateSelfHpMin": existing.get('gateSelfHpMin', 0),
+        "gateSelfHpMax": existing.get('gateSelfHpMax', 100),
+        "gateSelfMpMin": existing.get('gateSelfMpMin', 10),
+        "gateSelfMpMax": existing.get('gateSelfMpMax', 100),
+    }
+
+
+def _skill_rotation_build(cfg, optimal):
+    """Full config preserving existing non-rotation skills at priority 99."""
+    existing_map = {s['skillId']: s for s in cfg}
+    new_config = []
+    for opt in optimal:
+        existing = existing_map.get(opt['skillId'], {})
+        new_config.append(_skill_gate_entry(
+            opt['skillId'], opt['autoPriority'],
+            opt.get('autoEnabled', existing.get('autoEnabled', True)), existing))
+    optimal_ids = {r['skillId'] for r in optimal}
+    for sid, s in existing_map.items():
+        if sid not in optimal_ids:
+            new_config.append(_skill_gate_entry(
+                sid, 99, s.get('autoEnabled', True), s))
+    return new_config
+
+
+def _skill_rotation_apply(state, cid, name, new_config, optimal):
+    try:
+        result = api_put(f'/api/skills/config/{cid}', {"autoConfig": new_config}, state.token)
+        if isinstance(result, dict) and result.get('status') == 'ok':
+            state.log(f"  ✅ {name}: rotation updated ({len(optimal)} skills)")
+        else:
+            state.log(f"  ⚠️ {name}: update returned: {result}")
+    except Exception as e:
+        state.log(f"  ❌ {name}: update failed: {e}")
+
+
+def _skill_rotation_char(state, c):
+    cid = c['id']
+    name = c['name']
+    optimal = SKILL_ROTATIONS.get(CHAR_ROLE.get(cid, "dps"), [])
+    try:
+        cfg = api_get(f'/api/skills/config/{cid}', state.token)
+    except Exception as e:
+        state.log(f"  ⚠️ {name}: couldn't fetch config: {e}")
+        return
+    if not isinstance(cfg, list):
+        state.log(f"  ⚠️ {name}: no config returned")
+        return
+    current_active = [s for s in cfg if s.get('skillId') in {r['skillId'] for r in optimal}]
+    if _skill_rotation_check(state, name, cfg, current_active, optimal):
+        state.log(f"  ✅ {name}: rotation optimal ({len(optimal)} skills)")
+        return
+    _skill_rotation_apply(state, cid, name, _skill_rotation_build(cfg, optimal), optimal)
+
+
 def _skill_rotation(state, chars):
     # 5b. SKILL ROTATION MANAGEMENT
     # ══════════════════════════════════════════════
@@ -938,112 +1044,8 @@ def _skill_rotation(state, chars):
     state.log("SKILL ROTATIONS")
     state.log("─" * 50)
 
-    # Optimal rotations per role
-    ROTATIONS = {
-        "tank": [  # ShieldBot — priority: damage > utility
-            {"skillId": 42118, "autoPriority": 1, "autoEnabled": True, "name": "Mortal Blow"},
-            {"skillId": 200,   "autoPriority": 2, "autoEnabled": True, "name": "Power Strike"},
-            {"skillId": 13285, "autoPriority": 3, "autoEnabled": True, "name": "Power Shot"},
-        ],
-        "healer": [  # HermesHeal — priority: heals > damage
-            {"skillId": 67344, "autoPriority": 1, "autoEnabled": True, "name": "Battle Heal"},
-            {"skillId": 67493, "autoPriority": 2, "autoEnabled": True, "name": "Heal"},
-            {"skillId": 38310, "autoPriority": 3, "autoEnabled": True, "name": "Group Heal"},
-            {"skillId": 37042, "autoPriority": 4, "autoEnabled": True, "name": "Curse: Poison"},
-            {"skillId": 232,   "autoPriority": 5, "autoEnabled": True, "name": "Wind Strike"},
-        ],
-        "dps": [  # BuffBot — priority: DoT > nuke > sustain (NO heal skills in rotation)
-            # Heal skills removed from DPS rotation: _dps_tick calls _heal_party_members
-            # directly for emergency self-heal (HP<25%). Having heal skills in the rotation
-            # adds no value for manual DPS since _use_best_skill skips heal-type skills.
-            {"skillId": 37042, "autoPriority": 1, "autoEnabled": True, "name": "Curse: Poison"},
-            {"skillId": 232,   "autoPriority": 2, "autoEnabled": True, "name": "Wind Strike"},
-        ],
-    }
-
-    # Role-to-character mapping from CHARACTERS config
-    CHAR_ROLE = {
-        1069: "dps",
-        1070: "healer",
-        1071: "tank",
-    }
-
     for c in chars:
-        cid = c['id']
-        name = c['name']
-        role = CHAR_ROLE.get(cid, "dps")
-        optimal = ROTATIONS.get(role, [])
-
-        # Fetch current config
-        try:
-            cfg = api_get(f'/api/skills/config/{cid}', state.token)
-        except Exception as e:
-            state.log(f"  ⚠️ {name}: couldn't fetch config: {e}")
-            continue
-
-        if not isinstance(cfg, list):
-            state.log(f"  ⚠️ {name}: no config returned")
-            continue
-
-        # Check if current rotation matches optimal
-        current_active = [s for s in cfg if s.get('skillId') in {r['skillId'] for r in optimal}]
-        needs_update = False
-
-        if len(current_active) < len(optimal):
-            needs_update = True
-            state.log(f"  🔄 {name}: missing skills in rotation (has {len(current_active)}/{len(optimal)})")
-        else:
-            for opt in optimal:
-                found = next((s for s in current_active if s['skillId'] == opt['skillId']), None)
-                if not found:
-                    needs_update = True
-                    state.log(f"  🔄 {name}: missing {opt['name']}")
-                    break
-                if found.get('autoPriority') != opt['autoPriority']:
-                    needs_update = True
-                    state.log(f"  🔄 {name}: {opt['name']} priority {found.get('autoPriority')}→{opt['autoPriority']}")
-                    break
-
-        if needs_update:
-            # Build the full config preserving existing entries not in our rotation
-            existing_map = {s['skillId']: s for s in cfg}
-            new_config = []
-            for opt in optimal:
-                existing = existing_map.get(opt['skillId'], {})
-                new_config.append({
-                    "skillId": opt['skillId'],
-                    "autoPriority": opt['autoPriority'],
-                    "autoEnabled": opt.get('autoEnabled', existing.get('autoEnabled', True)),
-                    "gateSelfHpMin": existing.get('gateSelfHpMin', 0),
-                    "gateSelfHpMax": existing.get('gateSelfHpMax', 100),
-                    "gateSelfMpMin": existing.get('gateSelfMpMin', 10),
-                    "gateSelfMpMax": existing.get('gateSelfMpMax', 100),
-                })
-            # Keep any skills not in our rotation (passives, utility) at high priority
-            for sid, s in existing_map.items():
-                if sid not in {r['skillId'] for r in optimal}:
-                    new_config.append({
-                        "skillId": sid,
-                        "autoPriority": 99,
-                        "autoEnabled": s.get('autoEnabled', True),
-                        "gateSelfHpMin": s.get('gateSelfHpMin', 0),
-                        "gateSelfHpMax": s.get('gateSelfHpMax', 100),
-                        "gateSelfMpMin": s.get('gateSelfMpMin', 10),
-                        "gateSelfMpMax": s.get('gateSelfMpMax', 100),
-                    })
-
-            # Push updated config via PUT
-            try:
-                result = api_put(f'/api/skills/config/{cid}', {"autoConfig": new_config}, state.token)
-                if isinstance(result, dict) and result.get('status') == 'ok':
-                    state.log(f"  ✅ {name}: rotation updated ({len(optimal)} skills)")
-                else:
-                    state.log(f"  ⚠️ {name}: update returned: {result}")
-                # Also update SpacetimeDB via collector (will pick up next cycle)
-            except Exception as e:
-                state.log(f"  ❌ {name}: update failed: {e}")
-        else:
-            state.log(f"  ✅ {name}: rotation optimal ({len(optimal)} skills)")
+        _skill_rotation_char(state, c)
 
     # ══════════════════════════════════════════════
 
