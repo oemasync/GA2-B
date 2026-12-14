@@ -633,7 +633,7 @@ async def rotate_slots(rest, cid_list, target_zone=PARTY_ZONE):
     return out
 
 
-async def pool_gold_cycle(rest, cid_list, npc_id=1051, keep=80000, fill_to=150000):
+def pool_gold_cycle(rest, cid_list, npc_id=1051, keep=80000, fill_to=150000):
     """Redistribute gold through the ACCOUNT-SHARED warehouse (NPC 1051).
 
     Runs EVERY supervisor cycle (not just on connect) so the permanent
@@ -787,7 +787,7 @@ async def main():
             # warehouse every cycle. Runs at supervisor level so even the
             # permanent farmer (BuffBot, never toggled by rotation) gets pooled.
             if time.time() - last_pool >= POOL_S:
-                pool_lines = await pool_gold_cycle(r, cid_list)
+                pool_lines = pool_gold_cycle(r, cid_list)
                 changed.extend(pool_lines)
                 last_pool = time.time()
             # FAIR ROTATION: periodically swap an idle-but-healthy char into a

@@ -784,7 +784,7 @@ def _crafting_materials(state, chars):
     # ─────────────────────────────────────────────────
 
 
-async def _plan_zone_travels(state, chars):
+def _plan_zone_travels(state, chars):
     travels = []
     for c in chars:
         try:
@@ -917,7 +917,7 @@ async def _zone_progression(state, chars):
     state.log("═" * 50)
     state.log("ZONE PROGRESSION")
     state.log("─" * 50)
-    travels = await _plan_zone_travels(state, chars)
+    travels = _plan_zone_travels(state, chars)
     await _execute_zone_travel(state, travels)
 
 
