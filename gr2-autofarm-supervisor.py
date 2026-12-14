@@ -425,7 +425,8 @@ async def _travel_and_af_on(rest, cid, cfg, zone, label='travel'):
     return lines
 
 
-async def _ensure_dead(rest, cid, cfg, cid_list, target_zone, out):
+async def _ensure_dead(ctx, target_zone, out):
+    rest, cid, cfg, cid_list = ctx
     was_sheltered = cid in _sheltered
     victim = _free_slot_candidate(rest, cid_list, cid)
     _, pause_msg = await _pause_and_resume(rest, victim)
@@ -449,7 +450,8 @@ async def _ensure_dead(rest, cid, cfg, cid_list, target_zone, out):
     return out
 
 
-async def _ensure_af_off_in_zone(rest, cid, cfg, cid_list, st, out):
+async def _ensure_af_off_in_zone(ctx, st, out):
+    rest, cid, cfg, cid_list = ctx
     """Alive+in-zone but AF off: shelter if slots held, else toggle with backoff."""
     if rest_af(rest, cid) is True:
         return out
@@ -490,7 +492,7 @@ async def ensure_char_working(rest, cid, cid_list, target_zone):
     if st is None:
         return [f'{cfg["name"]}:char-not-found']
     if (st.get('hp') or 0) <= 0:
-        return await _ensure_dead(rest, cid, cfg, cid_list, target_zone, out)
+        return await _ensure_dead((rest, cid, cfg, cid_list), target_zone, out)
     if st.get('zone') != target_zone:
         if cid in _sheltered:
             out.append(f'{cfg["name"]}:sheltered (safe zone, rotation governs)')
@@ -504,7 +506,7 @@ async def ensure_char_working(rest, cid, cid_list, target_zone):
         if resume_msg:
             out.append(resume_msg)
         return out
-    return await _ensure_af_off_in_zone(rest, cid, cfg, cid_list, st, out)
+    return await _ensure_af_off_in_zone((rest, cid, cfg, cid_list), st, out)
 
 
 async def ensure_all_farming(rest, cid_list):

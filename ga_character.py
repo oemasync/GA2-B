@@ -3055,8 +3055,12 @@ class CharacterAgent:
                     and not (skill_info and skill_info.get('isPassive'))
                     and not (sid in self.skill_cooldowns and now < self.skill_cooldowns[sid]))
 
-    def _skill_gate_phase2(self, c, sid, skill_info, target_id, now, hp_pct, mp_pct, current_weapon):
-        """Weapon/DoT/HP-MP/MP-cost gates. True = keep evaluating."""
+    def _skill_gate_phase2(self, c, skill_info, ctx):
+        """Weapon/DoT/HP-MP/MP-cost gates. True = keep evaluating.
+
+        ctx packs (sid, target_id, now, hp_pct, mp_pct, current_weapon).
+        """
+        sid, target_id, now, hp_pct, mp_pct, current_weapon = ctx
         if skill_info and not self._check_weapon_requirement(skill_info.get('requiredWeapons', []), current_weapon):
             return False
         if self._is_dot_skill(skill_info) and sid in self._dot_skills and target_id in self._dot_skills[sid] and now < self._dot_skills[sid][target_id]:
@@ -3070,16 +3074,18 @@ class CharacterAgent:
             return False
         return True
 
-    def _skill_usable(self, c, target_id, now, hp_pct, mp_pct, current_weapon):
+    def _skill_usable(self, c, ctx):
         """Gate checks for one rotation entry. Returns (sid, skill_info, cast_ms)
         or None when skipped. Target-death aborts the whole tick via exception-free
-        sentinel: caller checks _target_alive separately before firing."""
+        sentinel: caller checks _target_alive separately before firing.
+        ctx packs (target_id, now, hp_pct, mp_pct, current_weapon)."""
+        target_id, now, hp_pct, mp_pct, current_weapon = ctx
         sid = c.get('skillId')
         skill_info = next((s for s in self.skills if s.get('id') == sid), None)
         if not self._skill_gate_phase1(c, sid, skill_info, now):
             return None
         cast_ms = (skill_info.get('castTimeMs', 0) or 0) if skill_info else 0
-        if not self._skill_gate_phase2(c, sid, skill_info, target_id, now, hp_pct, mp_pct, current_weapon):
+        if not self._skill_gate_phase2(c, skill_info, (sid, target_id, now, hp_pct, mp_pct, current_weapon)):
             return None
         if skill_info and skill_info.get('type') == 'heal':
             return None
@@ -3190,7 +3196,7 @@ class CharacterAgent:
         mp_pct = self.mp / max(self.max_mp, 1)
         current_weapon = self._get_current_weapon()
         for c in self.auto_config:
-            picked = self._skill_usable(c, target_id, now, hp_pct, mp_pct, current_weapon)
+            picked = self._skill_usable(c, (target_id, now, hp_pct, mp_pct, current_weapon))
             if picked is None:
                 continue
             sid, skill_info, cast_ms = picked

@@ -251,7 +251,8 @@ def _gear_try_equip_best(state, name, cid, candidates, current):
         return current
 
 
-def _gear_wizard_warnings(state, name, weapon, has_weapon, bag_staves):
+def _gear_wizard_warnings(state, name, weapon, ctx):
+    has_weapon, bag_staves = ctx
     """NO WEAPON / wrong-weapon warnings for wizards."""
     if not has_weapon and not bag_staves:
         state.log(f"  ⚠️ {name}: NO WEAPON EQUIPPED")
@@ -259,20 +260,23 @@ def _gear_wizard_warnings(state, name, weapon, has_weapon, bag_staves):
         state.log(f"  ⚠️ {name}: using {weapon}! Needs a staff (wizard)")
 
 
-def _gear_weapon_equip(state, cls, name, cid, bag, weapon, wpn_stats, has_weapon):
-    """Bag-weapon auto-equip for one char. Returns (current_matk, current_patk)."""
+def _gear_weapon_equip(state, cls, name, ctx):
+    """Bag-weapon auto-equip for one char. Returns (current_matk, current_patk).
+    ctx packs (cid, bag, weapon, wpn_stats, has_weapon)."""
+    cid, bag, weapon, wpn_stats, has_weapon = ctx
     bag_staves, bag_swords = _gear_bag_weapons(cls, bag)
     current_matk = wpn_stats.get('m_atk', 0)
     current_patk = wpn_stats.get('p_atk', 0)
     if cls == 'wizard':
         current_matk = _gear_try_equip_best(state, name, cid, bag_staves, current_matk)
-        _gear_wizard_warnings(state, name, weapon, has_weapon, bag_staves)
+        _gear_wizard_warnings(state, name, weapon, (has_weapon, bag_staves))
     elif cls == 'fighter':
         current_patk = _gear_try_equip_best(state, name, cid, bag_swords, current_patk)
     return current_matk, current_patk
 
 
-def _gear_equip_item(state, name, cid, item, slot, label):
+def _gear_equip_item(state, name, label, ctx):
+    cid, item, slot = ctx
     """Equip one bag item to a slot, logging status/failure."""
     state.log(f"  {label} {name}: equipping {item.get('itemName', label)} to {slot}")
     try:
@@ -307,16 +311,17 @@ def _gear_accessory_tips(state, cls, filled_slots):
         state.log("  💡 Silver Amulet (+3 M.Def/P.Def, ~18K) — open amulet slot")
 
 
-def _gear_accessories(state, cls, name, cid, bag, equipped):
+def _gear_accessories(state, cls, name, ctx):
+    cid, bag, equipped = ctx
     bag_rings, bag_amulets, empty_slots, filled_slots, ring_slots_empty = _gear_accessory_split(bag, equipped)
     for ring in bag_rings:
         if not ring_slots_empty:
             break
         slot = ring_slots_empty.pop(0)
-        _gear_equip_item(state, name, cid, ring, slot, '💍')
+        _gear_equip_item(state, name, '💍', (cid, ring, slot))
     if 'amulet' in empty_slots:
         for amulet in bag_amulets:
-            _gear_equip_item(state, name, cid, amulet, 'amulet', '📿')
+            _gear_equip_item(state, name, '📿', (cid, amulet, 'amulet'))
             break
     _gear_accessory_tips(state, cls, filled_slots)
 
@@ -361,7 +366,7 @@ def _gear_checks(state, chars):
         weapon_slot = equipped.get('main_hand') or equipped.get('two_hand')
         has_weapon = weapon_slot is not None and weapon != 'NONE'
         bag = inv_data.get('bag', [])
-        current_matk, current_patk = _gear_weapon_equip(state, cls, name, cid, bag, weapon, wpn_stats, has_weapon)
+        current_matk, current_patk = _gear_weapon_equip(state, cls, name, (cid, bag, weapon, wpn_stats, has_weapon))
         char_gold = c.get('gold', 0)
         if cls == 'wizard':
             upgrades = state.find_weapon_upgrade(cls, current_matk, 0, lv)
@@ -383,11 +388,12 @@ def _gear_checks(state, chars):
                     state.log(f"  💡 Next upgrade: {next_wpn['name']} (P.Atk {next_wpn['patk']}, {next_wpn['price']:,}g) — {status}")
             else:
                 state.log("  ✅ Best-in-slot weapon for current level")
-        _gear_accessories(state, cls, name, cid, bag, equipped)
+        _gear_accessories(state, cls, name, (cid, bag, equipped))
         _gear_armor_suggestion(state, c, cls, lv, equipped)
 
 
-def _shop_buy_equip(state, cid, shop_id, item_id, match, equipped_prefix="Equipped"):
+def _shop_buy_equip(state, ctx, equipped_prefix="Equipped"):
+    cid, shop_id, item_id, match = ctx
     """Buy one shop item, reload bag, equip first match. Returns True if equipped."""
     try:
         result = api_post(f'/api/shop/{shop_id}/buy',
@@ -430,12 +436,12 @@ def _warehouse_staff_buys(state, chars):
         wiz_gold = wiz.get('gold', 0)
         if current_matk < 32 and wiz_gold >= 137659:
             state.log(f"\n  \U0001f6d2 Buying Oak Staff (M.Atk 32, 137,659g) for {cname}")
-            _shop_buy_equip(state, cid, BEST_STAFF_SHOP, STAFF_ITEM_IDS['oak'],
-                            lambda it: 'oak staff' in it.get('itemName', '').lower())
+            _shop_buy_equip(state, (cid, BEST_STAFF_SHOP, STAFF_ITEM_IDS['oak'],
+                            lambda it: 'oak staff' in it.get('itemName', '').lower()))
         if current_matk < 55 and wiz_gold >= 275318:
             state.log(f"\n  \U0001f6d2 Buying Arcane Staff (M.Atk 55, 275,318g) for {cname}")
-            _shop_buy_equip(state, cid, BEST_ARCANE_SHOP, STAFF_ITEM_IDS['arcane'],
-                            lambda it: 'arcane staff' in it.get('itemName', '').lower())
+            _shop_buy_equip(state, (cid, BEST_ARCANE_SHOP, STAFF_ITEM_IDS['arcane'],
+                            lambda it: 'arcane staff' in it.get('itemName', '').lower()))
 
 
 def _warehouse_accessory_buys(state, chars):
@@ -455,16 +461,16 @@ def _warehouse_accessory_buys(state, chars):
             state.log(f"  \U0001f6d2 Buying Silver Ring (+3 M.Atk/P.Atk, {19034:,}g) for {cname}")
             target_slot = 'ring1' if not has_ring1 else 'ring2'
             ring_id = ACCESSORY_ITEM_IDS['silver_ring']
-            _shop_buy_equip(state, cid, ring_shop, ring_id,
-                            lambda it, rid=ring_id: rid == it.get('itemId'),
+            _shop_buy_equip(state, (cid, ring_shop, ring_id,
+                            lambda it, rid=ring_id: rid == it.get('itemId')),
                             equipped_prefix=f"Equipped to {target_slot}")
         if not has_amulet and cgold >= 18072:
             bag_amulet_count = sum(1 for i in bag if 'amulet' in i.get('itemName', '').lower())
             if bag_amulet_count == 0:
                 state.log(f"  \U0001f6d2 Buying Silver Amulet (+3 M.Def/P.Def, {18072:,}g) for {cname}")
                 amulet_id = ACCESSORY_ITEM_IDS['silver_amulet']
-                _shop_buy_equip(state, cid, amulet_shop, amulet_id,
-                                lambda it, aid=amulet_id: aid == it.get('itemId'))
+                _shop_buy_equip(state, (cid, amulet_shop, amulet_id,
+                                lambda it, aid=amulet_id: aid == it.get('itemId')))
 
 
 def _warehouse_pooling(state, chars):
@@ -819,7 +825,8 @@ async def _zone_progression(state, chars):
     await _execute_zone_travel(state, travels)
 
 
-def _quest_advance_if_in_zone(state, cid, qid, qname, target_zones, zid):
+def _quest_advance_if_in_zone(state, ctx):
+    cid, qid, qname, target_zones, zid = ctx
     if not (target_zones and zid in target_zones and 'party' not in qname.lower()):
         return
     state.log("     🎯 In target zone! Advancing quest...")
@@ -853,7 +860,7 @@ def _quest_report_active(state, c, active):
             state.log(f"  📋 {name}: «{qname}» — {stage}")
             if tz_names:
                 state.log(f"       Zone: {', '.join(tz_names)}")
-            _quest_advance_if_in_zone(state, cid, qid, qname, target_zones, zid)
+            _quest_advance_if_in_zone(state, (cid, qid, qname, target_zones, zid))
     else:
         state.log(f"  {name}: no active quests")
 
