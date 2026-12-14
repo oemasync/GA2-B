@@ -677,78 +677,65 @@ def _crafting_materials(state, chars):
     # ─────────────────────────────────────────────────
 
 
+def _plan_travel_append(state, travels, c, name, path, target_zid):
+    travels.append({"char_id": c['id'], "char_name": name, "path": path, "target": target_zid})
+
+
+def _plan_travel_for_char(state, c, travels):
+    name = c['name']
+    lv = c['level']
+    zid = c['currentZoneId']
+    zn = state.get_zone_name(zid)
+    zone_obj = state.zones.get(zid, {})
+    zone_type = zone_obj.get('type', 'unknown')
+    zmin, zmax = state.get_zone_level_range(zid)
+    target_ids = state.get_best_zone_ids(lv)
+    if not target_ids:
+        state.log(f"  {name}: No progression tier for Lv{lv} (endgame?)")
+        return
+    target_zid = next((tid for tid in target_ids if tid in state.zones), None)
+    if target_zid is None:
+        state.log(f"  {name}: No valid zone found in tier for Lv{lv}")
+        return
+    target_name = state.get_zone_name(target_zid)
+    outleveled = lv >= zmax
+    in_city = zone_type == 'city'
+    if zid == target_zid:
+        state.log(f"  ✅ {name} Lv{lv} — {zn} (correct zone)")
+    elif outleveled or in_city:
+        reason = 'outleveled' if outleveled else 'in city'
+        state.log(f"  📍 {name} Lv{lv} — {reason} {zn} (Lv{zmin}-{zmax}, type:{zone_type})")
+        path = state.bfs_path(zid, target_zid)
+        if path and len(path) <= 15:
+            next_hop = path[1] if len(path) > 1 else target_zid
+            next_name = state.get_zone_name(next_hop)
+            hops_left = len(path) - 1
+            state.log(f"     → Target: {target_name} ({hops_left} hop{'s' if hops_left > 1 else ''}, next: {next_name})")
+            _plan_travel_append(state, travels, c, name, path, target_zid)
+        else:
+            reason2 = "no path found" if not path else f"too far ({len(path) - 1} hops)"
+            state.log(f"     → Wanted: {target_name} ({reason2})")
+    else:
+        # In valid zone range, but check if there's a strictly better zone
+        tzmin, tzmax = state.get_zone_level_range(target_zid)
+        if lv >= tzmin and lv <= tzmax and zid != target_zid and zmax < tzmax:
+            path = state.bfs_path(zid, target_zid)
+            if path and len(path) <= 3:
+                state.log(f"  ⬆️ {name} Lv{lv} — {zn} → upgrade to {target_name}")
+                _plan_travel_append(state, travels, c, name, path, target_zid)
+                return
+        state.log(f"  ✅ {name} Lv{lv} — {zn} (Lv{zmin}-{zmax}, valid)")
+
+
 def _plan_zone_travels(state, chars):
     travels = []
     for c in chars:
         try:
-            name = c['name']
-            lv = c['level']
-            zid = c['currentZoneId']
-            zn = state.get_zone_name(zid)
-            zone_obj = state.zones.get(zid, {})
-            zone_type = zone_obj.get('type', 'unknown')
-
-            zmin, zmax = state.get_zone_level_range(zid)
-
-            # Determine best zone
-            target_ids = state.get_best_zone_ids(lv)
-            if not target_ids:
-                state.log(f"  {name}: No progression tier for Lv{lv} (endgame?)")
-                continue
-
-            # Find first valid target zone that exists in world map
-            target_zid = None
-            for tid in target_ids:
-                if tid in state.zones:
-                    target_zid = tid
-                    break
-
-            if target_zid is None:
-                state.log(f"  {name}: No valid zone found in tier for Lv{lv}")
-                continue
-
-            target_name = state.get_zone_name(target_zid)
-
-            # Check if outleveled (lv >= zmax means ready to move up)
-            outleveled = lv >= zmax
-            in_city = zone_type == 'city'
-            already_at_target = zid == target_zid
-
-            if already_at_target:
-                state.log(f"  ✅ {name} Lv{lv} — {zn} (correct zone)")
-            elif outleveled or in_city:
-                reason = 'outleveled' if outleveled else 'in city'
-                state.log(f"  📍 {name} Lv{lv} — {reason} {zn} (Lv{zmin}-{zmax}, type:{zone_type})")
-                path = state.bfs_path(zid, target_zid)
-                if path and len(path) <= 15:
-                    next_hop = path[1] if len(path) > 1 else target_zid
-                    next_name = state.get_zone_name(next_hop)
-                    hops_left = len(path) - 1
-                    state.log(f"     → Target: {target_name} ({hops_left} hop{'s' if hops_left>1 else ''}, next: {next_name})")
-                    travels.append({"char_id": c['id'], "char_name": name, "path": path, "target": target_zid})
-                else:
-                    reason2 = "no path found" if not path else f"too far ({len(path)-1} hops)"
-                    state.log(f"     → Wanted: {target_name} ({reason2})")
-            else:
-                # In valid zone range, but check if there's a strictly better zone
-                tzmin, tzmax = state.get_zone_level_range(target_zid)
-                if lv >= tzmin and lv <= tzmax and zid != target_zid and zmax < tzmax:
-                    path = state.bfs_path(zid, target_zid)
-                    if path and len(path) <= 3:
-                        next_hop = path[1] if len(path) > 1 else target_zid
-                        state.log(f"  ⬆️ {name} Lv{lv} — {zn} → upgrade to {target_name}")
-                        travels.append({"char_id": c['id'], "char_name": name, "path": path, "target": target_zid})
-                    else:
-                        state.log(f"  ✅ {name} Lv{lv} — {zn} (Lv{zmin}-{zmax}, valid)")
-                else:
-                    state.log(f"  ✅ {name} Lv{lv} — {zn} (Lv{zmin}-{zmax}, valid)")
+            _plan_travel_for_char(state, c, travels)
         except Exception as e:
             cname = c.get('name', f'#{c.get("id", "?")}')
             state.log(f"  ⚠️ Error checking {cname}: {e}")
             continue
-
-    return travels
-
     return travels
 
 
