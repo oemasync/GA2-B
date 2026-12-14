@@ -74,7 +74,7 @@ async def _supervise_daemon(state, chars):
             try:
                 os.remove(daemon_pid_file)
             except OSError:
-                pass
+                pass  # Daemon already gone
     if not daemon_running:
         label = 'Autofarm supervisor' if os.path.exists(supervisor_script) else 'Combat daemon'
         print(f"  🔧 {label} not running — starting it...")
@@ -100,7 +100,7 @@ def _status_weapon_stats(weapon_item):
         try:
             wpn_stats = json.loads(weapon_item['statsJson'])
         except Exception:
-            pass
+            pass  # Malformed statsJson - empty stats stand
     return wpn_stats
 
 
@@ -115,7 +115,7 @@ def _status_armor_stats(equipped_slots):
                 armor_stats['mdef'] += ps.get('m_def', 0)
                 armor_stats['count'] += 1
             except Exception:
-                pass
+                pass  # Malformed piece statsJson - piece skipped
     return armor_stats
 
 
@@ -557,7 +557,7 @@ def _ah_collect_pickups(state, chars):
                         except urllib.request.HTTPError as e:
                             state.log(f"     \u2192 FAILED: {e.code}")
         except Exception:
-            pass
+            pass  # Pickup fetch is best-effort per char
 
 
 def _auction_house(state, chars):
@@ -907,7 +907,7 @@ def _party_quest(state, chars):
                     party_quest_stage = si.get('label', 'Unknown')
                     break
         except Exception:
-            pass
+            pass  # Shop buy is best-effort; failure logged by caller path
         if party_quest_active:
             break
 
@@ -1119,7 +1119,7 @@ def _bag_sell_duplicate(state, cid, bag, item_name, count):
                     state.token)
                 state.log(f"       Sold {qty - 1}× to NPC: {json.dumps(result)[:100]}")
             except Exception:
-                pass
+                pass  # NPC sell is best-effort
             break
 
 
@@ -1167,7 +1167,7 @@ async def main():
                 os.remove(lockfile)
                 print(f"  🐕 Removed stale .tick.lock (age: {int(age)}s)")
         except OSError:
-            pass
+            pass  # Lock already gone or not removable
 
     state = State()
 

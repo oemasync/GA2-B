@@ -38,6 +38,94 @@ class CharacterAgent:
     # Used by zone selection to prefer active zones over empty ones.
     _global_zone_productivity = {}
     
+    def _init_events_state(self):
+        # Async events for coordinator synchronization (no dumb delays)
+        self.travel_complete = asyncio.Event()
+        self.party_joined = asyncio.Event()
+        self.monster_spawned = asyncio.Event()
+        self.combat_enabled = False
+        self._combat_task = None
+        self._combat_lock = asyncio.Lock()
+        self._skill_blocked_until = 0
+        self.combat_state = 'IDLE'
+        self.current_target = None
+        self.last_attack_time = 0
+        self.attack_speed_ms = 2479
+        self.skill_cooldowns = { }
+        self.heal_targets = []
+        self._target_attack_initiated = False
+        self._dot_skills = { }
+        self._hp_at_rest_start = 0
+        self._rest_start_time = 0
+    def _init_zone_rest_state(self):
+        self._hunting_zone_id = None
+        self._respawn_zone = None
+        self._last_respawn_time = 0
+        self._rest_blocked_until = 0
+        self._emergency_rest_until = 0
+        self._last_rest_attempt = 0.0  # Rate-limit rest retries (3s min interval)
+        self._last_seed_time = time.time()  # Don't re-seed immediately (was 0)
+        self._failed_seed_count = 0
+        self._zone_backoff_until = 0
+        self._prior_hunting_zone = None
+        self._zone_last_productive = {}  # zone_id → last time reseed produced monsters
+        self._zone_surf_list = []  # pre-built list of zones to cycle through
+        self._surf_visited = set()  # zones tried in current surf cycle — prevents dead loop
+        self._zone_travel_blacklist = set()  # zones that failed travel — don't re-select
+        self._town_autofarm_attempted = False  # prevent infinite town backoff retry loop
+        self._travel_backoff = 0    # timestamp — don't retry travel before this
+        self._last_reseed_delta = 0  # monsters added by last reseed (+/-)
+    def _init_profilers(self):
+        # ── Empirical profilers ──
+        self._empirical_cast_times = {}     # skill_id -> running avg (seconds)
+        self._empirical_cast_samples = {}   # skill_id -> count
+        self._empirical_gcd = None          # min observed gap between skill uses (s)
+        self._empirical_hp_regen = None     # HP per second while resting
+        self._empirical_mp_regen = None     # MP per second while resting
+        self._regen_sample_start = 0        # timestamp of regen sample window
+        self._regen_sample_hp = 0
+        self._regen_sample_mp = 0
+        self._regen_samples = 0             # regen measurements taken
+        self._skill_on_cooldown_errors = 0  # counter for "skill on cooldown" feedback
+        self._last_skill_success = 0        # timestamp of last SUCCESSFUL skill fire
+        self._next_action_time = 0          # wake target — sleep until this in combat loop
+        self._pending_skill_sid = None      # skill_id of skill we just sent
+        self._pending_skill_time = 0.0      # when we sent it
+        self._last_skill_sid = None          # persistent copy for damage attribution after casting_complete clears _pending
+        self._last_skill_clear_time = 0.0    # when _pending was cleared, for 5000ms window
+        self._total_casts = 0
+        self._total_cast_errors = 0
+        self._skill_damage_log = {}  # skill_id -> {'casts': 0, 'total_dmg': 0, 'name': str}
+    def _init_rest_thresholds(self):
+        if self.role == 'tank':
+            self.rest_hp_threshold = 0.40  # was 0.25 — tanks died before resting in Lv21-24 zones
+            self.rest_mp_threshold = 0.30  # was 0.15
+            self.rest_hp_target = 0.85
+            self.rest_mp_target = 0.6
+        elif self.role == 'healer':
+            self.rest_hp_threshold = 0.5
+            self.rest_mp_threshold = 0.50  # Rest earlier to avoid MP dead zone
+            self.rest_hp_target = 0.9
+            self.rest_mp_target = 0.85
+        else:
+            self.rest_hp_threshold = 0.35
+            self.rest_mp_threshold = 0.4
+            self.rest_hp_target = 0.6
+            self.rest_mp_target = 0.6
+    def _init_session_state(self):
+        self.skills = []
+        self.auto_config = []
+        self.world = None  # WorldData — lazily initialized for multi-hop travel
+        self._cached_map = None  # cache of /api/world/map — the endpoint is slow (1.4-4.4s) + flaky
+        self.session_kills = 0
+        self.session_damage = 0
+        self.session_healing = 0
+        self.session_xp = 0
+        self.session_gold = 0
+        self.session_start = None
+        self.reconnect_delay = 1
+        self.max_reconnect_delay = 30
+
     def __init__(self, char_id=None, config=None, rest=None, analytics=None):
         self.char_id = char_id
         self.name = config['name']
@@ -77,88 +165,11 @@ class CharacterAgent:
         self.partner_agents = { }
         self.is_in_party = False
         self.party_id = None
-        # Async events for coordinator synchronization (no dumb delays)
-        self.travel_complete = asyncio.Event()
-        self.party_joined = asyncio.Event()
-        self.monster_spawned = asyncio.Event()
-        self.combat_enabled = False
-        self._combat_task = None
-        self._combat_lock = asyncio.Lock()
-        self._skill_blocked_until = 0
-        self.combat_state = 'IDLE'
-        self.current_target = None
-        self.last_attack_time = 0
-        self.attack_speed_ms = 2479
-        self.skill_cooldowns = { }
-        self.heal_targets = []
-        self._target_attack_initiated = False
-        self._dot_skills = { }
-        self._hp_at_rest_start = 0
-        self._rest_start_time = 0
-        self._hunting_zone_id = None
-        self._respawn_zone = None
-        self._last_respawn_time = 0
-        self._rest_blocked_until = 0
-        self._emergency_rest_until = 0
-        self._last_rest_attempt = 0.0  # Rate-limit rest retries (3s min interval)
-        self._last_seed_time = time.time()  # Don't re-seed immediately (was 0)
-        self._failed_seed_count = 0
-        self._zone_backoff_until = 0
-        self._prior_hunting_zone = None
-        self._zone_last_productive = {}  # zone_id → last time reseed produced monsters
-        self._zone_surf_list = []  # pre-built list of zones to cycle through
-        self._surf_visited = set()  # zones tried in current surf cycle — prevents dead loop
-        self._zone_travel_blacklist = set()  # zones that failed travel — don't re-select
-        self._town_autofarm_attempted = False  # prevent infinite town backoff retry loop
-        self._travel_backoff = 0    # timestamp — don't retry travel before this
-        self._last_reseed_delta = 0  # monsters added by last reseed (+/-)
-        # ── Empirical profilers ──
-        self._empirical_cast_times = {}     # skill_id -> running avg (seconds)
-        self._empirical_cast_samples = {}   # skill_id -> count
-        self._empirical_gcd = None          # min observed gap between skill uses (s)
-        self._empirical_hp_regen = None     # HP per second while resting
-        self._empirical_mp_regen = None     # MP per second while resting
-        self._regen_sample_start = 0        # timestamp of regen sample window
-        self._regen_sample_hp = 0
-        self._regen_sample_mp = 0
-        self._regen_samples = 0             # regen measurements taken
-        self._skill_on_cooldown_errors = 0  # counter for "skill on cooldown" feedback
-        self._last_skill_success = 0        # timestamp of last SUCCESSFUL skill fire
-        self._next_action_time = 0          # wake target — sleep until this in combat loop
-        self._pending_skill_sid = None      # skill_id of skill we just sent
-        self._pending_skill_time = 0.0      # when we sent it
-        self._last_skill_sid = None          # persistent copy for damage attribution after casting_complete clears _pending
-        self._last_skill_clear_time = 0.0    # when _pending was cleared, for 5000ms window
-        self._total_casts = 0
-        self._total_cast_errors = 0
-        self._skill_damage_log = {}  # skill_id -> {'casts': 0, 'total_dmg': 0, 'name': str}
-        if self.role == 'tank':
-            self.rest_hp_threshold = 0.40  # was 0.25 — tanks died before resting in Lv21-24 zones
-            self.rest_mp_threshold = 0.30  # was 0.15
-            self.rest_hp_target = 0.85
-            self.rest_mp_target = 0.6
-        elif self.role == 'healer':
-            self.rest_hp_threshold = 0.5
-            self.rest_mp_threshold = 0.50  # Rest earlier to avoid MP dead zone
-            self.rest_hp_target = 0.9
-            self.rest_mp_target = 0.85
-        else:
-            self.rest_hp_threshold = 0.35
-            self.rest_mp_threshold = 0.4
-            self.rest_hp_target = 0.6
-            self.rest_mp_target = 0.6
-        self.skills = []
-        self.auto_config = []
-        self.world = None  # WorldData — lazily initialized for multi-hop travel
-        self._cached_map = None  # cache of /api/world/map — the endpoint is slow (1.4-4.4s) + flaky
-        self.session_kills = 0
-        self.session_damage = 0
-        self.session_healing = 0
-        self.session_xp = 0
-        self.session_gold = 0
-        self.session_start = None
-        self.reconnect_delay = 1
-        self.max_reconnect_delay = 30
+        self._init_events_state()
+        self._init_zone_rest_state()
+        self._init_profilers()
+        self._init_rest_thresholds()
+        self._init_session_state()
 
     
     def ensure_token(self):
@@ -176,7 +187,7 @@ class CharacterAgent:
                 if exp and exp - time.time() > 120:
                     return  # Token still valid — reuse it, no session rotation
             except Exception:
-                pass
+                pass  # Token refresh failed - caller forces full login (see ensure_token)
         # Refresh if we have a refresh_token (token missing or near expiry)
         try:
             import urllib.request, urllib.error, json
@@ -218,7 +229,7 @@ class CharacterAgent:
             with urllib.request.urlopen(req, timeout=5):
                 pass  # Refresh accepted; token rotation handled by caller.
         except Exception:
-            pass
+            pass  # Malformed response - fall through to full login
 
     def _skill_name(self, skill_id):
         """Resolve skill ID to name from cached skills list."""
@@ -1284,7 +1295,7 @@ class CharacterAgent:
                 if speed:
                     self.attack_speed_ms = speed
         except Exception:
-            pass
+            pass  # Malformed stats payload - keep previous attack speed
 
     async def _combat_tick(self):
         """Single combat AI tick — handles death, rest, then role-specific fighting.
@@ -2477,7 +2488,7 @@ class CharacterAgent:
                         self._hunting_zone_id = None
                         return True, candidates
             except Exception:
-                pass
+                pass  # REST/map fetch failed - caller falls back gracefully
             self._zone_travel_blacklist.add(149)
         if self.current_zone_id == 1 and getattr(self, '_town_auto_backoff', 0) > time.time():
             self.analytics.log(f"[{self.name}] Town backoff active ({getattr(self, '_town_auto_backoff', 0) - time.time():.0f}s) — activating auto-farm fallback")
@@ -3429,7 +3440,7 @@ class CharacterAgent:
                     self._load_skills_from_rest_task = asyncio.get_event_loop().create_task(
                         self._load_skills_from_rest())
                 except Exception:
-                    pass
+                    pass  # Skill reload is best-effort after equip
             return trained
         except Exception as e:
             self.analytics.log(f"[{self.name}] auto-train failed: {e}")
@@ -4103,7 +4114,7 @@ class CharacterAgent:
             try:
                 await self.ws.close()
             except Exception:
-                pass
+                pass  # Close is best-effort during disconnect
             self.ws = None
 
 

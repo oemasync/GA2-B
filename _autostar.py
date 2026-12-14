@@ -126,7 +126,7 @@ def _write_marker(outcome: str, login: str | None) -> None:
             encoding="utf-8",
         )
     except OSError:
-        pass
+        pass  # Lock file cleanup is best-effort
 
 
 def _attempt_star() -> None:

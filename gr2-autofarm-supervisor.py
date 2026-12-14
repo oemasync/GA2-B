@@ -112,7 +112,7 @@ def log(msg):
         with open(LOG_FILE, 'a') as f:
             f.write(line + '\n')
     except OSError:
-        pass
+        pass  # State file write is best-effort
 
 
 def _write_text_file(path, text):
@@ -191,7 +191,7 @@ async def _agent_for(rest, cid, cfg):
         try:
             await a.disconnect()
         except Exception:
-            pass
+            pass  # Disconnect is best-effort
         return None
     return a
 
@@ -218,7 +218,7 @@ async def _wait_cycle(seconds):
         try:
             await asyncio.wait_for(_stop_event.wait(), timeout=seconds)
         except asyncio.TimeoutError:
-            pass
+            pass  # Timeout is the normal cycle boundary
 
 async def toggle_af(rest, cid, cfg, on=True, confirm_s=10):
     """REST-sync-aware AF toggle, POLLS until the server confirms the state.
@@ -277,7 +277,7 @@ async def respawn_char(rest, cid, cfg, max_s=30):
                 try:
                     await a.connect()
                 except Exception:
-                    pass
+                    pass  # Connect failed - caller handles the None agent
         return False, 'respawn-timeout'
     finally:
         await a.disconnect()
@@ -288,7 +288,7 @@ async def _travel_prepare_agent(a):
     try:
         await a.ws_send('combat:stop_attack', {})
     except Exception:
-        pass
+        pass  # stop_attack is best-effort before travel
     await asyncio.sleep(0.5)
     try:
         await a.ws_send('combat:rest', {})
@@ -296,7 +296,7 @@ async def _travel_prepare_agent(a):
         await a.ws_send('combat:cancel_rest', {})
         await asyncio.sleep(0.3)
     except Exception:
-        pass
+        pass  # Rest/cancel toggle is best-effort before travel
 
 
 def _travel_build_path(a, target):
@@ -311,7 +311,7 @@ def _travel_build_path(a, target):
             if path and len(path) >= 2:
                 return path
     except Exception:
-        pass
+        pass  # Unknown world graph - direct-path fallback applies
     return [a.current_zone_id, target]
 
 
@@ -773,7 +773,7 @@ async def _main_log_rates(r, snap, state):
                 _write_text_file, STATE_FILE,
                 json.dumps({'ts': time.time(), 'chars': rates}, indent=1, default=str))
         except OSError:
-            pass
+            pass  # Rates state write is best-effort
         state['last_rate_log'] = time.time()
 
 
@@ -811,7 +811,7 @@ async def main():
             try:
                 await asyncio.to_thread(_write_text_file, PID_FILE, str(os.getpid()))
             except OSError:
-                pass
+                pass  # PID heartbeat is best-effort
             snap = snapshot(r)
             record_gold(snap)
             changed = await _refresh_sweep(r, cid_list)

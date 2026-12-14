@@ -418,7 +418,7 @@ class AgentCoordinator:
             try:
                 await asyncio.wait_for(agent.travel_complete.wait(), timeout=40)
             except asyncio.TimeoutError:
-                pass
+                pass  # Travel timeout - caller treats as not arrived
             agent._hunting_zone_id = target_zone
         return agent.current_zone_id == target_zone
 

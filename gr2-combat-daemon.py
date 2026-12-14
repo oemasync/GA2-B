@@ -69,7 +69,7 @@ async def main():
             while coord._running:
                 await asyncio.sleep(5)
         except KeyboardInterrupt:
-            pass
+            pass  # KeyboardInterrupt exits the loop below
         finally:
             if log_fh:
                 log_fh.close()
