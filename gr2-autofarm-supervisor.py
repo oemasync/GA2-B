@@ -736,8 +736,49 @@ async def _refresh_sweep(r, cid_list):
     return changed
 
 
+async def _recover_shelter_state(r, cid_list):
+    """Re-mark chars resting AF-off in the safe city as sheltered (boot)."""
+    for cid in cid_list:
+        st = rest_state(r, cid)
+        if st and (st.get('hp') or 0) > 0 and st.get('zone') == SAFE_ZONE and rest_af(r, cid) is not True:
+            _sheltered[cid] = time.time()
+            log(f'start: recovered shelter for {CHARACTERS[cid]["name"]} (in {SAFE_ZONE})')
+
+
+async def _main_cycle_passes(r, cid_list, state):
+    """Timed passes inside the main loop; mutates `state` timers."""
+    changed = []
+    # PROGRESSION PASS (2026-08-05): the permanent farmer (BuffBot) never
+    # gets a WS connect, so its connect-path progression never runs.
+    if time.time() - state['last_progression'] >= PROGRESSION_S:
+        changed.extend(await progression_pass(r, cid_list))
+        state['last_progression'] = time.time()
+    # GOLD POOLING: balance all chars through the shared warehouse.
+    if time.time() - state['last_pool'] >= POOL_S:
+        changed.extend(pool_gold_cycle(r, cid_list))
+        state['last_pool'] = time.time()
+    # FAIR ROTATION: periodically swap an idle-but-healthy char into a slot.
+    if time.time() - state['last_rotation'] >= ROTATE_S:
+        changed.extend(await rotate_slots(r, cid_list))
+        state['last_rotation'] = time.time()
+    return changed
+
+
+async def _main_log_rates(r, snap, state):
+    if time.time() - state['last_rate_log'] >= RATE_WINDOW_S:
+        rates = report_rates(snap)
+        log(f'rates {json.dumps(rates)}')
+        try:
+            await asyncio.to_thread(
+                _write_text_file, STATE_FILE,
+                json.dumps({'ts': time.time(), 'chars': rates}, indent=1, default=str))
+        except OSError:
+            pass
+        state['last_rate_log'] = time.time()
+
+
 async def main():
-    global _last_rotation, _stop_event
+    global _stop_event
     _stop_event = asyncio.Event()
     r = RestClient(ACCOUNT_EMAIL, ACCOUNT_PASSWORD)
     r.login()
@@ -751,28 +792,19 @@ async def main():
 
     cid_list = list(ORDER)
     # RECOVER SHELTER STATE after a restart (2026-08-05): _sheltered is
-    # in-memory, so a crash/restart loses it. Any char resting AF-off in the
-    # safe city from a prior rotation would otherwise get dragged back to its
-    # hunting zone by ensure_char_working. Re-mark them sheltered on boot.
-    for cid in cid_list:
-        st = rest_state(r, cid)
-        if st and (st.get('hp') or 0) > 0 and st.get('zone') == SAFE_ZONE and rest_af(r, cid) is not True:
-            _sheltered[cid] = time.time()
-            log(f'start: recovered shelter for {CHARACTERS[cid]["name"]} (in {SAFE_ZONE})')
+    # in-memory; re-mark chars resting AF-off in the safe city on boot.
+    await _recover_shelter_state(r, cid_list)
     logmsg = await ensure_all_farming(r, cid_list)
     for m in logmsg:
         log(m)
 
     # No long verify loop — a capped 3rd char (2-farmer server limit) can't be
-    # forced into a slot, retrying it just wastes connect time and toggles the
-    # ACTIVE farmers off. The main loop's ensure + fair-rotation handles the
-    # 3rd slot promptly. Just report the sweep result and move on.
+    # forced into a slot; the main loop's ensure + fair-rotation handles it.
     log(f'AF sweep complete: {json.dumps({CHARACTERS[c]["name"]: rest_af(r, c) for c in cid_list})}')
 
     # Persistent loop — keep ALL chars alive + farming. Never defer anyone.
-    last_rate_log = time.time()
-    last_pool = 0.0
-    last_progression = 0.0
+    timers = {'last_rate_log': time.time(), 'last_pool': 0.0,
+              'last_progression': 0.0, 'last_rotation': _last_rotation}
     while _running:
         try:
             await _wait_cycle(CYCLE_S)
@@ -783,39 +815,10 @@ async def main():
             snap = snapshot(r)
             record_gold(snap)
             changed = await _refresh_sweep(r, cid_list)
-            # PROGRESSION PASS (2026-08-05): the permanent farmer (BuffBot)
-            # never gets a WS connect, so its connect-path progression
-            # (auto-equip/train/talisman/quests) never runs. Briefly connect
-            # every char on a timer so ALL chars get the progression wiring.
-            if time.time() - last_progression >= PROGRESSION_S:
-                prog_lines = await progression_pass(r, cid_list)
-                changed.extend(prog_lines)
-                last_progression = time.time()
-            # GOLD POOLING (2026-08-05): balance all chars through the shared
-            # warehouse every cycle. Runs at supervisor level so even the
-            # permanent farmer (BuffBot, never toggled by rotation) gets pooled.
-            if time.time() - last_pool >= POOL_S:
-                pool_lines = pool_gold_cycle(r, cid_list)
-                changed.extend(pool_lines)
-                last_pool = time.time()
-            # FAIR ROTATION: periodically swap an idle-but-healthy char into a
-            # farm slot so no one is permanently sidelined by the 2-farmer cap.
-            if time.time() - _last_rotation >= ROTATE_S:
-                lines = await rotate_slots(r, cid_list)
-                changed.extend(lines)
-                _last_rotation = time.time()
+            changed.extend(await _main_cycle_passes(r, cid_list, timers))
             if changed:
                 log('cycle ' + ' | '.join(changed))
-            if time.time() - last_rate_log >= RATE_WINDOW_S:
-                rates = report_rates(snap)
-                log(f'rates {json.dumps(rates)}')
-                try:
-                    await asyncio.to_thread(
-                        _write_text_file, STATE_FILE,
-                        json.dumps({'ts': time.time(), 'chars': rates}, indent=1, default=str))
-                except OSError:
-                    pass
-                last_rate_log = time.time()
+            await _main_log_rates(r, snap, timers)
         except asyncio.CancelledError:
             raise
         except Exception as e:
