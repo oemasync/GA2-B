@@ -156,17 +156,8 @@ class AgentCoordinator:
                 await agent.ws_send('respawn', {})
                 await asyncio.sleep(2)
 
-    async def _check_monsters(self):
-        '''Check monster counts across all chars. If total pool is low or
-        a char is stuck with the same 1 monster for too long, trigger reseed.'''
-        if not self.chars:
-            return
-        now = time.time()
-
-        # Skip if we reseeded recently
-        if now - self._last_seed_time < self._reseed_interval:
-            return
-
+    def _scan_monster_pool(self, now):
+        """Scan chars for total/stale monsters (extracted)."""
         total_monsters = 0
         all_low = True
         stale_target = None
@@ -195,24 +186,30 @@ class AgentCoordinator:
                     setattr(self, f'{cid}_mon_stale_since', now)
                 setattr(self, stale_key, mcount)
 
+        return total_monsters, all_low, stale_target
+
+    async def _check_monsters(self):
+        '''Check monster counts across all chars. If total pool is low or
+        a char is stuck with the same 1 monster for too long, trigger reseed.'''
+        if not self.chars:
+            return
+        now = time.time()
+
+        # Skip if we reseeded recently
+        if now - self._last_seed_time < self._reseed_interval:
+            return
+
+        total_monsters, all_low, stale_target = self._scan_monster_pool(now)
         # Trigger reseed if total pool is tiny OR a char is stale
         if total_monsters < 2 or stale_target or (total_monsters < 3 and all_low):
             self.analytics.log(f'🌀 Low monster pool ({total_monsters} total across all chars) — coordinated reseed...')
             await self._coord_reseed()
 
-    async def _coord_reseed(self):
-        '''Disband party → travel to common zone → seed monsters → re-form party → re-enable combat.'''
-        if not self.chars:
-            return
-
-        # 1. Disable combat on all chars first
+    async def _disband_party(self, sorted_ids):
+        """Steps 1-2 of _coord_reseed: disable combat, disband party."""
         for cid, agent in self.chars.items():
             if agent.combat_enabled:
                 agent.disable_combat()
-
-        # 2. Disband party: lets leave on all chars
-        sorted_ids = sorted(self.chars.keys())
-        # Non-leaders leave first, then leader
         for cid in sorted_ids[1:]:
             agent = self.chars[cid]
             if agent.connected and agent.is_in_party:
@@ -222,10 +219,17 @@ class AgentCoordinator:
         if leader.connected and leader.is_in_party:
             await leader.ws_send('party:leave', {})
             await asyncio.sleep(2)
-        # Reset party state on all
         for cid, agent in self.chars.items():
             agent.is_in_party = False
             agent.party_members = {}
+
+    async def _coord_reseed(self):
+        '''Disband party → travel to common zone → seed monsters → re-form party → re-enable combat.'''
+        if not self.chars:
+            return
+
+        sorted_ids = sorted(self.chars.keys())
+        await self._disband_party(sorted_ids)
 
         # 3. Travel all chars to the SAME hunting zone (never a city).
         #    Old code picked the first char's _hunting_zone_id or current zone
@@ -365,6 +369,21 @@ class AgentCoordinator:
         self.analytics.log('✅ Coordinated reseed complete')
 
     
+    def _score_zone(self, zid, sorted_ids):
+        """Reach/direct-hop score for one candidate zone."""
+        reach = 0
+        direct = 0
+        for cid in sorted_ids:
+            agent = self.chars[cid]
+            if not agent.connected or not agent.current_zone_id:
+                continue
+            path = self.world.find_path(agent.current_zone_id, zid)
+            if path:
+                reach += 1
+                if len(path) == 2:
+                    direct += 1
+        return reach * 100 + direct * 40
+
     def _pick_common_hunting_zone(self, sorted_ids, min_level):
         '''Choose a hunting ground reachable by the most connected chars that
         covers the party's lowest level (so every member can fight there).
@@ -386,19 +405,8 @@ class AgentCoordinator:
             return None
         best = None
         best_score = -1
-        for zid, zi in candidates:
-            reach = 0
-            direct = 0
-            for cid in sorted_ids:
-                agent = self.chars[cid]
-                if not agent.connected or not agent.current_zone_id:
-                    continue
-                path = self.world.find_path(agent.current_zone_id, zid)
-                if path:
-                    reach += 1
-                    if len(path) == 2:  # [from, to] == single hop
-                        direct += 1
-            score = reach * 100 + direct * 40
+        for zid, _zi in candidates:
+            score = self._score_zone(zid, sorted_ids)
             if best is None or score > best_score:
                 best = zid
                 best_score = score
@@ -491,59 +499,51 @@ class AgentCoordinator:
         if leader.is_in_party:
             return
 
-        # Try to form party: leader invites others
         for cid in sorted_ids[1:]:
             member = self.chars[cid]
             if not member.connected:
                 continue
-            # Create invite_received event for this member if needed
-            if not hasattr(member, '_invite_received_event'):
-                member._invite_received_event = asyncio.Event()
-            member._invite_received_event.clear()
-            member._pending_invite_from = None
-            member.party_joined.clear()
-            
-            # Send invite
-            await leader.party_invite(member.name)
-            
-            # Wait for invite_received event with timeout
-            try:
-                await asyncio.wait_for(member._invite_received_event.wait(), timeout=3)
-            except asyncio.TimeoutError:
-                self.analytics.log(f'  ⚠️ {member.name} invite timed out')
-                continue
-            
-            # Accept if invite was received
-            if getattr(member, '_pending_invite_from', None) == leader_id:
-                await member.party_accept(leader_id)
-                # Wait for party state to confirm join (poll is_in_party)
-                self.analytics.log(f'  Waiting for {member.name} to join party...')
-                joined = False
-                for _ in range(10):  # 5s total
-                    await asyncio.sleep(0.5)
-                    if member.is_in_party or leader.is_in_party:
-                        joined = True
-                        break
-                if joined:
-                    self.analytics.log(f'  ✓ {member.name} joined party')
-                else:
-                    # Accept may have failed (expired) — retry once
-                    self.analytics.log(f'  ⚠️ {member.name} party join timed out, retrying...')
-                    member._invite_received_event.clear()
-                    member._pending_invite_from = None
-                    member.party_joined.clear()
-                    await leader.party_invite(member.name)
-                    try:
-                        await asyncio.wait_for(member._invite_received_event.wait(), timeout=3)
-                    except asyncio.TimeoutError:
-                        continue
-                    if getattr(member, '_pending_invite_from', None) == leader_id:
-                        await member.party_accept(leader_id)
-                        for _ in range(10):
-                            await asyncio.sleep(0.5)
-                            if member.is_in_party or leader.is_in_party:
-                                self.analytics.log(f'  ✓ {member.name} joined party (retry)')
-                                break
+            await self._invite_member(leader, leader_id, member)
+
+    async def _invite_member(self, leader, leader_id, member):
+        """Invite one member and wait for the join (extracted from
+        _ensure_party, incl. the single retry)."""
+        if not hasattr(member, '_invite_received_event'):
+            member._invite_received_event = asyncio.Event()
+        member._invite_received_event.clear()
+        member._pending_invite_from = None
+        member.party_joined.clear()
+        await leader.party_invite(member.name)
+        try:
+            await asyncio.wait_for(member._invite_received_event.wait(), timeout=3)
+        except asyncio.TimeoutError:
+            self.analytics.log(f'  ⚠️ {member.name} invite timed out')
+            return
+        if getattr(member, '_pending_invite_from', None) != leader_id:
+            return
+        await member.party_accept(leader_id)
+        self.analytics.log(f'  Waiting for {member.name} to join party...')
+        for _ in range(10):
+            await asyncio.sleep(0.5)
+            if member.is_in_party or leader.is_in_party:
+                self.analytics.log(f'  ✓ {member.name} joined party')
+                return
+        self.analytics.log(f'  ⚠️ {member.name} party join timed out, retrying...')
+        member._invite_received_event.clear()
+        member._pending_invite_from = None
+        member.party_joined.clear()
+        await leader.party_invite(member.name)
+        try:
+            await asyncio.wait_for(member._invite_received_event.wait(), timeout=3)
+        except asyncio.TimeoutError:
+            return
+        if getattr(member, '_pending_invite_from', None) == leader_id:
+            await member.party_accept(leader_id)
+            for _ in range(10):
+                await asyncio.sleep(0.5)
+                if member.is_in_party or leader.is_in_party:
+                    self.analytics.log(f'  ✓ {member.name} joined party (retry)')
+                    break
 
     def _progression_check(self):
         '''Check gear, zones, and suggest improvements.

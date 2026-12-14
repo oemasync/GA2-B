@@ -93,6 +93,7 @@ _farmer_started = {}   # cid -> timestamp when it started farming (for rotation 
 
 _gold_history = {}      # char_id -> deque[(t, gold)]
 _running = True
+_stop_event = None  # asyncio.Event set by shutdown(); created in main()
 # Consecutive WS/toggle failures per char -> exponential backoff. This is for
 # TRANSIENT server errors, NOT for "the char is disposable."
 _fail = dict.fromkeys(CHARACTERS, 0)
@@ -207,6 +208,17 @@ async def _poll_af_state(rest, cid, on, confirm_s):
         if rest_af(rest, cid) == on:
             return True, time.time() - t0
     return False, time.time() - t0
+
+async def _wait_cycle(seconds):
+    """Wait `seconds` or until shutdown is signalled (Event-based, per
+    GitRoll polling smell) — replaces the CYCLE_S sleep-poll in main()."""
+    if _stop_event is None:
+        await asyncio.sleep(seconds)
+    else:
+        try:
+            await asyncio.wait_for(_stop_event.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass
 
 async def toggle_af(rest, cid, cfg, on=True, confirm_s=10):
     """REST-sync-aware AF toggle, POLLS until the server confirms the state.
@@ -702,7 +714,8 @@ async def progression_pass(rest, cid_list):
 
 
 async def main():
-    global _last_rotation
+    global _last_rotation, _stop_event
+    _stop_event = asyncio.Event()
     r = RestClient(ACCOUNT_EMAIL, ACCOUNT_PASSWORD)
     r.login()
     if not getattr(r, 'token', None):
@@ -739,7 +752,7 @@ async def main():
     last_progression = 0.0
     while _running:
         try:
-            await asyncio.sleep(CYCLE_S)
+            await _wait_cycle(CYCLE_S)
             try:
                 await asyncio.to_thread(_write_text_file, PID_FILE, str(os.getpid()))
             except OSError:
@@ -805,6 +818,8 @@ async def main():
 def shutdown(*_):
     global _running
     _running = False
+    if _stop_event is not None:
+        _stop_event.set()
     log('🛑 shutting down')
 
 

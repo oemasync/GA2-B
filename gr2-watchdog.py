@@ -27,18 +27,20 @@ CHAR_ZONE = {1069: 53, 1070: 53, 1071: 64188}
 SAFE_ZONE = 149
 
 
-def main():
-    issues = []
-    # 1. Supervisor service health
+def _service_issue():
+    """Issue string if the supervisor service is not active, else None."""
     try:
         out = subprocess.run(['systemctl', 'is-active', 'gr2-autofarm-supervisor.service'],
                              capture_output=True, text=True, timeout=15)
         if out.stdout.strip() != 'active':
-            issues.append(f'⚠️ gr2-autofarm-supervisor.service is {out.stdout.strip() or "unknown"}!')
+            return f'⚠️ gr2-autofarm-supervisor.service is {out.stdout.strip() or "unknown"}!'
     except Exception as e:
-        issues.append(f'⚠️ could not check supervisor service: {e}')
+        return f'⚠️ could not check supervisor service: {e}'
+    return None
 
-    # 2. Character state
+
+def _load_chars():
+    """Login and return the normalized per-char list (exits on failure)."""
     r = RestClient(ACCOUNT_EMAIL, ACCOUNT_PASSWORD)
     r.login()
     if not getattr(r, 'token', None):
@@ -50,18 +52,35 @@ def main():
         sys.exit(1)
     per_char = []
     for c in chars:
-        cid = c.get('id')
-        name = c.get('name')
-        lv = c.get('level')
-        zone = c.get('currentZoneId')
-        state = c.get('state')
-        farming = c.get('isAutoFarming')
-        hp = c.get('hp') or 0
-        max_hp = c.get('maxHp') or 1
-        target = CHAR_ZONE.get(cid)
-        per_char.append({'id': cid, 'name': name, 'lv': lv, 'zone': zone,
-                         'target': target, 'state': state, 'farming': farming,
-                         'hp': hp, 'max_hp': max_hp})
+        per_char.append({'id': c.get('id'), 'name': c.get('name'),
+                         'lv': c.get('level'), 'zone': c.get('currentZoneId'),
+                         'target': CHAR_ZONE.get(c.get('id')),
+                         'state': c.get('state'),
+                         'farming': c.get('isAutoFarming'),
+                         'hp': c.get('hp') or 0, 'max_hp': c.get('maxHp') or 1})
+    return per_char
+
+
+def _char_issue(c):
+    """Return an alert string for one char, or None when healthy."""
+    name, lv = c['name'], c['lv']
+    zone, target, state = c['zone'], c['target'], c['state']
+    hp, max_hp = c['hp'], c['max_hp']
+    sheltered = (not c['farming']) and zone == SAFE_ZONE and state != 'dead'
+    if zone != target and not sheltered:
+        return f'{name} (Lv{lv}): WRONG ZONE {zone} (should be {target}) | State:{state}'
+    if state == 'dead' or hp <= 0:
+        return f'{name} (Lv{lv}): DEAD at zone {zone}!'
+    if hp < max_hp * 0.3:
+        return f'{name} (Lv{lv}): LOW HP {hp}/{max_hp} at zone {zone}'
+    return None
+
+def main():
+    issues = []
+    svc = _service_issue()
+    if svc:
+        issues.append(svc)
+    per_char = _load_chars()
 
     # The server caps 2 simultaneous farm sessions; the 3rd char is rotated
     # out to af=false (idle) by fair-rotation by design. So ONE idle char is
@@ -70,16 +89,9 @@ def main():
     #   - MORE than one char is not-farming (>1 idle means production loss)
     #   - the farm service is down
     for c in per_char:
-        name, lv, zone, target, state = c['name'], c['lv'], c['zone'], c['target'], c['state']
-        hp, max_hp = c['hp'], c['max_hp']
-        # A char resting AF-off in the safe city is rotation-sheltered (normal).
-        sheltered = (not c['farming']) and zone == SAFE_ZONE and state != 'dead'
-        if zone != target and not sheltered:
-            issues.append(f'{name} (Lv{lv}): WRONG ZONE {zone} (should be {target}) | State:{state}')
-        elif state == 'dead' or hp <= 0:
-            issues.append(f'{name} (Lv{lv}): DEAD at zone {zone}!')
-        elif hp < max_hp * 0.3:
-            issues.append(f'{name} (Lv{lv}): LOW HP {hp}/{max_hp} at zone {zone}')
+        issue = _char_issue(c)
+        if issue:
+            issues.append(issue)
     idle = [c['name'] for c in per_char if not c['farming'] and c['state'] != 'traveling']
     if len(idle) > 1:
         issues.append(f'{len(idle)} chars NOT FARMING (should be ≤1 rotated out): {" ".join(idle)}')

@@ -29,6 +29,24 @@ FILES = [
 ]
 
 
+def _verify():
+    """Diff every synced file back against the repo; return mismatch count."""
+    bad = 0
+    for f in FILES:
+        src = os.path.join(REPO, f)
+        dst = os.path.join(RUNTIME, f)
+        if not os.path.exists(src):
+            continue
+        try:
+            with open(src, 'rb') as a, open(dst, 'rb') as b:
+                if a.read() != b.read():
+                    bad += 1
+                    print(f'  MISMATCH: {f}')
+        except OSError as e:
+            bad += 1
+            print(f'  READ ERR: {f}: {e}')
+    return bad
+
 def main():
     verify = '--verify' in sys.argv
     copied = 0
@@ -41,20 +59,7 @@ def main():
         copied += 1
     print(f'synced {copied} files -> {RUNTIME}')
     if verify:
-        bad = 0
-        for f in FILES:
-            src = os.path.join(REPO, f)
-            dst = os.path.join(RUNTIME, f)
-            if not os.path.exists(src):
-                continue
-            try:
-                with open(src, 'rb') as a, open(dst, 'rb') as b:
-                    if a.read() != b.read():
-                        bad += 1
-                        print(f'  MISMATCH: {f}')
-            except OSError as e:
-                bad += 1
-                print(f'  READ ERR: {f}: {e}')
+        bad = _verify()
         print(f'verify: {"OK (all match)" if bad == 0 else f"{bad} MISMATCHES"}')
         return 1 if bad else 0
     return 0

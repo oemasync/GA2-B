@@ -1640,90 +1640,84 @@ class CharacterAgent:
         mp_pct = self.mp / max(self.max_mp, 1)
 
         if self.is_resting:
-            self.combat_state = 'RESTING'
-            # If in combat while resting, check if we should cancel rest and fight.
-            # But if HP is critically low (below rest_hp_target), KEEP RESTING even
-            # with monsters — fighting at low HP produces 0 kills and just drains more
-            # HP in a rest-cancel loop. Only stop resting when HP recovers enough to
-            # fight effectively.
-            if self.is_in_combat or self.monsters or self.is_autofarming:
-                hp_pct = self.hp / max(self.max_hp, 1)
-                # Keep resting if HP below target — ignore monsters until recovered.
-                # Extend grace period to prevent rest-cancel loop.
-                if hp_pct < self.rest_hp_target:
-                    self._emergency_rest_until = time.time() + 5.0
-                elif getattr(self, '_emergency_rest_until', 0) > time.time():
-                    pass  # Stay resting during grace period
-                else:
-                    await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
-                    self.is_resting = False
-                    self.combat_state = 'IDLE'
-                    return False
-            # If we're taking damage while resting (monsters attacking), cancel rest
-            # But not during emergency grace period — HP fluctuations are normal during recovery.
-            # Also keep resting if HP is below rest_hp_target (same logic as above).
-            if self.hp < self._hp_at_rest_start:
-                hp_pct = self.hp / max(self.max_hp, 1)
-                if hp_pct < self.rest_hp_target:
-                    # HP loss while still below target — keep resting, extend grace
-                    self._emergency_rest_until = time.time() + 5.0
-                    self._hp_at_rest_start = self.hp  # Reset baseline
-                elif getattr(self, '_emergency_rest_until', 0) > time.time():
-                    self._hp_at_rest_start = self.hp  # Reset baseline during grace
-                else:
-                    await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
-                    self.is_resting = False
-                    self.combat_state = 'IDLE'
-                    return False
-            # Rest timeout — dynamic: estimate time to reach targets based on
-            # how much HP/MP is missing. Uses empirical regen rates if available.
-            missing_hp = self.max_hp * self.rest_hp_target - self.hp
-            missing_mp = self.max_mp * self.rest_mp_target - self.mp
-            # Sample regen every 5s to build empirical rates
-            if self._regen_sample_start == 0:
-                self._regen_sample_start = time.time()
-                self._regen_sample_hp = self.hp
-                self._regen_sample_mp = self.mp
-            elif time.time() - self._regen_sample_start >= 5.0:
-                elapsed = time.time() - self._regen_sample_start
-                hp_rate = (self.hp - self._regen_sample_hp) / elapsed
-                mp_rate = (self.mp - self._regen_sample_mp) / elapsed
-                if hp_rate > 0 and hp_rate < self.max_hp * 0.5:  # Sanity
-                    if self._empirical_hp_regen is None:
-                        self._empirical_hp_regen = hp_rate
-                    else:
-                        self._empirical_hp_regen = self._empirical_hp_regen * 0.7 + hp_rate * 0.3
-                if mp_rate > 0 and mp_rate < self.max_mp * 0.5:
-                    if self._empirical_mp_regen is None:
-                        self._empirical_mp_regen = mp_rate
-                    else:
-                        self._empirical_mp_regen = self._empirical_mp_regen * 0.7 + mp_rate * 0.3
-                self._regen_samples += 1
-                self._regen_sample_start = time.time()
-                self._regen_sample_hp = self.hp
-                self._regen_sample_mp = self.mp
-            # Use empirical regen if we have samples, otherwise conservative estimate
-            regen_hp_sec = self._empirical_hp_regen if self._empirical_hp_regen and self._regen_samples >= 2 else self.max_hp * 0.05
-            regen_mp_sec = self._empirical_mp_regen if self._empirical_mp_regen and self._regen_samples >= 2 else self.max_mp * 0.03
-            time_to_full = max(
-                missing_hp / max(regen_hp_sec, 1),
-                missing_mp / max(regen_mp_sec, 1)
-            ) + 3.0  # 3s buffer
-            rest_timeout = max(15.0, min(time_to_full, 60.0))
-            if time.time() - self._rest_start_time > rest_timeout:
-                await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
-                self.is_resting = False
-                self.combat_state = 'IDLE'
+            return await self._rest_tick(hp_pct, mp_pct)
+        if self.is_in_combat:
+            return await self._force_exit_and_rest(hp_pct, mp_pct)
+        # Don't retry rest too soon after a "cannot rest while in combat" rejection
+        if getattr(self, '_rest_blocked_until', 0) > time.time():
+            # During the emergency grace period (after force-exit), skip the backoff
+            # so we can retry rest immediately. The force-exit cleared local combat
+            # state but the server rejected rest — another try after the server
+            # processes the stop_attack should succeed.
+            if getattr(self, '_emergency_rest_until', 0) <= time.time():
                 return False
-            if hp_pct >= self.rest_hp_target and mp_pct >= self.rest_mp_target:
-                await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
-                self.is_resting = False
-                self.combat_state = 'IDLE'
-            # Update HP baseline — if HP rose during rest, use new peak for damage detection
-            if self.hp > self._hp_at_rest_start:
-                self._hp_at_rest_start = self.hp
-            return True
 
+        # Don't rest mid-combat unless below rest threshold
+        # The role handlers call _check_rest_needed before checking monsters,
+        # so without this guard chars try to rest while monsters are alive,
+        # get rejected with "cannot rest while in combat", cycle error+backoff.
+        # When monsters are cleared, _combat_tick handles rest at line 1339.
+        if self.monsters:
+            # When monsters are alive, low MP is normally fine for HP-based classes,
+            # but if MP is critically low (below half of rest_mp_threshold), the
+            # character can't cast skills — only auto-attack. Force rest to recover
+            # MP so skills become available again.
+            emergency_mp = self.rest_mp_threshold * 0.5
+            if hp_pct >= self.rest_hp_threshold and mp_pct >= emergency_mp:
+                return False
+        else:
+            # No monsters: use a higher threshold to ensure combat-readiness.
+            # When returning from travel at low HP, the rest_hp_threshold (0.25)
+            # is too low — characters arrive at 30% HP, 30% > 25% means rest is
+            # skipped, and with no monsters they sit IDLE until passive regen
+            # slowly brings HP up. Use rest_hp_target * 0.8 as the effective
+            # rest threshold when idle — ensures characters are combat-ready
+            # when monsters arrive.
+            idle_hp_threshold = self.rest_hp_target * 0.8
+            idle_mp_threshold = self.rest_mp_target * 0.8
+            if hp_pct >= idle_hp_threshold and mp_pct >= idle_mp_threshold:
+                return False
+        # Rate-limit rest retries: minimum 2s between attempts.
+        # After force-exit (stale combat state cleared locally), the server
+        # may still consider the character in combat. A 200ms retry storm
+        # produces 25+ rest rejections in 5s (all wasted). A 2s interval
+        # gives the server time to process combat exit before accepting rest.
+        if time.time() - getattr(self, '_last_rest_attempt', 0) < 2.0:
+            return False
+
+        # When no monsters, use idle thresholds for rest initiation.
+        # Default to normal thresholds for the monsters case.
+        effective_hp_threshold = self.rest_hp_threshold
+        effective_mp_threshold = self.rest_mp_threshold
+        if not self.monsters:
+            effective_hp_threshold = self.rest_hp_target * 0.8
+            effective_mp_threshold = self.rest_mp_target * 0.8
+
+        if hp_pct < effective_hp_threshold or mp_pct < effective_mp_threshold:
+            if not self.is_resting:
+                # Record attempt time for rate-limiting
+                self._last_rest_attempt = time.time()
+                # Stop auto-attack first (can't rest while in combat)
+                if self._target_attack_initiated:
+                    await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
+                    self._target_attack_initiated = False
+                    await asyncio.sleep(0.3)
+                # Set emergency grace before sending rest — if the server rejects
+                # with "not resting", the error handler will skip tracking the
+                # error (expected rejection while server combat timer expires).
+                # Without this, every rejected rest from the simple path adds to
+                # the error count and sets a backoff.
+                self._emergency_rest_until = time.time() + 15.0
+                await self.ws_send(MSG_COMBAT_REST, {})
+                self.is_resting = True
+                self._hp_at_rest_start = self.hp  # Track HP for damage detection
+                self._rest_start_time = time.time()  # Track duration for timeout
+                self.combat_state = 'RESTING'
+            return True
+        return False
+
+    async def _force_exit_and_rest(self, hp_pct, mp_pct):
+        """Combat force-exit rest path (extracted)."""
         # Can't rest while in combat
         if self.is_in_combat:
             # Force-exit combat state when it's stale — no monsters to fight.
@@ -1866,78 +1860,95 @@ class CharacterAgent:
                 return False
             else:
                 return False
-        # Don't retry rest too soon after a "cannot rest while in combat" rejection
-        if getattr(self, '_rest_blocked_until', 0) > time.time():
-            # During the emergency grace period (after force-exit), skip the backoff
-            # so we can retry rest immediately. The force-exit cleared local combat
-            # state but the server rejected rest — another try after the server
-            # processes the stop_attack should succeed.
-            if getattr(self, '_emergency_rest_until', 0) <= time.time():
-                return False
 
-        # Don't rest mid-combat unless below rest threshold
-        # The role handlers call _check_rest_needed before checking monsters,
-        # so without this guard chars try to rest while monsters are alive,
-        # get rejected with "cannot rest while in combat", cycle error+backoff.
-        # When monsters are cleared, _combat_tick handles rest at line 1339.
-        if self.monsters:
-            # When monsters are alive, low MP is normally fine for HP-based classes,
-            # but if MP is critically low (below half of rest_mp_threshold), the
-            # character can't cast skills — only auto-attack. Force rest to recover
-            # MP so skills become available again.
-            emergency_mp = self.rest_mp_threshold * 0.5
-            if hp_pct >= self.rest_hp_threshold and mp_pct >= emergency_mp:
+    async def _rest_tick(self, hp_pct, mp_pct):
+        """Resting-state path of _check_rest_needed. Returns True
+        when still resting, False when rest was cancelled."""
+        if self.is_resting:
+            self.combat_state = 'RESTING'
+            # If in combat while resting, check if we should cancel rest and fight.
+            # But if HP is critically low (below rest_hp_target), KEEP RESTING even
+            # with monsters — fighting at low HP produces 0 kills and just drains more
+            # HP in a rest-cancel loop. Only stop resting when HP recovers enough to
+            # fight effectively.
+            if self.is_in_combat or self.monsters or self.is_autofarming:
+                hp_pct = self.hp / max(self.max_hp, 1)
+                # Keep resting if HP below target — ignore monsters until recovered.
+                # Extend grace period to prevent rest-cancel loop.
+                if hp_pct < self.rest_hp_target:
+                    self._emergency_rest_until = time.time() + 5.0
+                elif getattr(self, '_emergency_rest_until', 0) > time.time():
+                    pass  # Stay resting during grace period
+                else:
+                    await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
+                    self.is_resting = False
+                    self.combat_state = 'IDLE'
+                    return False
+            # If we're taking damage while resting (monsters attacking), cancel rest
+            # But not during emergency grace period — HP fluctuations are normal during recovery.
+            # Also keep resting if HP is below rest_hp_target (same logic as above).
+            if self.hp < self._hp_at_rest_start:
+                hp_pct = self.hp / max(self.max_hp, 1)
+                if hp_pct < self.rest_hp_target:
+                    # HP loss while still below target — keep resting, extend grace
+                    self._emergency_rest_until = time.time() + 5.0
+                    self._hp_at_rest_start = self.hp  # Reset baseline
+                elif getattr(self, '_emergency_rest_until', 0) > time.time():
+                    self._hp_at_rest_start = self.hp  # Reset baseline during grace
+                else:
+                    await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
+                    self.is_resting = False
+                    self.combat_state = 'IDLE'
+                    return False
+            # Rest timeout — dynamic: estimate time to reach targets based on
+            # how much HP/MP is missing. Uses empirical regen rates if available.
+            missing_hp = self.max_hp * self.rest_hp_target - self.hp
+            missing_mp = self.max_mp * self.rest_mp_target - self.mp
+            # Sample regen every 5s to build empirical rates
+            if self._regen_sample_start == 0:
+                self._regen_sample_start = time.time()
+                self._regen_sample_hp = self.hp
+                self._regen_sample_mp = self.mp
+            elif time.time() - self._regen_sample_start >= 5.0:
+                elapsed = time.time() - self._regen_sample_start
+                hp_rate = (self.hp - self._regen_sample_hp) / elapsed
+                mp_rate = (self.mp - self._regen_sample_mp) / elapsed
+                if hp_rate > 0 and hp_rate < self.max_hp * 0.5:  # Sanity
+                    if self._empirical_hp_regen is None:
+                        self._empirical_hp_regen = hp_rate
+                    else:
+                        self._empirical_hp_regen = self._empirical_hp_regen * 0.7 + hp_rate * 0.3
+                if mp_rate > 0 and mp_rate < self.max_mp * 0.5:
+                    if self._empirical_mp_regen is None:
+                        self._empirical_mp_regen = mp_rate
+                    else:
+                        self._empirical_mp_regen = self._empirical_mp_regen * 0.7 + mp_rate * 0.3
+                self._regen_samples += 1
+                self._regen_sample_start = time.time()
+                self._regen_sample_hp = self.hp
+                self._regen_sample_mp = self.mp
+            # Use empirical regen if we have samples, otherwise conservative estimate
+            regen_hp_sec = self._empirical_hp_regen if self._empirical_hp_regen and self._regen_samples >= 2 else self.max_hp * 0.05
+            regen_mp_sec = self._empirical_mp_regen if self._empirical_mp_regen and self._regen_samples >= 2 else self.max_mp * 0.03
+            time_to_full = max(
+                missing_hp / max(regen_hp_sec, 1),
+                missing_mp / max(regen_mp_sec, 1)
+            ) + 3.0  # 3s buffer
+            rest_timeout = max(15.0, min(time_to_full, 60.0))
+            if time.time() - self._rest_start_time > rest_timeout:
+                await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
+                self.is_resting = False
+                self.combat_state = 'IDLE'
                 return False
-        else:
-            # No monsters: use a higher threshold to ensure combat-readiness.
-            # When returning from travel at low HP, the rest_hp_threshold (0.25)
-            # is too low — characters arrive at 30% HP, 30% > 25% means rest is
-            # skipped, and with no monsters they sit IDLE until passive regen
-            # slowly brings HP up. Use rest_hp_target * 0.8 as the effective
-            # rest threshold when idle — ensures characters are combat-ready
-            # when monsters arrive.
-            idle_hp_threshold = self.rest_hp_target * 0.8
-            idle_mp_threshold = self.rest_mp_target * 0.8
-            if hp_pct >= idle_hp_threshold and mp_pct >= idle_mp_threshold:
-                return False
-        # Rate-limit rest retries: minimum 2s between attempts.
-        # After force-exit (stale combat state cleared locally), the server
-        # may still consider the character in combat. A 200ms retry storm
-        # produces 25+ rest rejections in 5s (all wasted). A 2s interval
-        # gives the server time to process combat exit before accepting rest.
-        if time.time() - getattr(self, '_last_rest_attempt', 0) < 2.0:
-            return False
-
-        # When no monsters, use idle thresholds for rest initiation.
-        # Default to normal thresholds for the monsters case.
-        effective_hp_threshold = self.rest_hp_threshold
-        effective_mp_threshold = self.rest_mp_threshold
-        if not self.monsters:
-            effective_hp_threshold = self.rest_hp_target * 0.8
-            effective_mp_threshold = self.rest_mp_target * 0.8
-
-        if hp_pct < effective_hp_threshold or mp_pct < effective_mp_threshold:
-            if not self.is_resting:
-                # Record attempt time for rate-limiting
-                self._last_rest_attempt = time.time()
-                # Stop auto-attack first (can't rest while in combat)
-                if self._target_attack_initiated:
-                    await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
-                    self._target_attack_initiated = False
-                    await asyncio.sleep(0.3)
-                # Set emergency grace before sending rest — if the server rejects
-                # with "not resting", the error handler will skip tracking the
-                # error (expected rejection while server combat timer expires).
-                # Without this, every rejected rest from the simple path adds to
-                # the error count and sets a backoff.
-                self._emergency_rest_until = time.time() + 15.0
-                await self.ws_send(MSG_COMBAT_REST, {})
-                self.is_resting = True
-                self._hp_at_rest_start = self.hp  # Track HP for damage detection
-                self._rest_start_time = time.time()  # Track duration for timeout
-                self.combat_state = 'RESTING'
+            if hp_pct >= self.rest_hp_target and mp_pct >= self.rest_mp_target:
+                await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
+                self.is_resting = False
+                self.combat_state = 'IDLE'
+            # Update HP baseline — if HP rose during rest, use new peak for damage detection
+            if self.hp > self._hp_at_rest_start:
+                self._hp_at_rest_start = self.hp
             return True
-        return False
+
 
     def _clean_monsters(self):
         """Remove dead and stale monsters from list."""
