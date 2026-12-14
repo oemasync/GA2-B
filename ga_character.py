@@ -632,11 +632,8 @@ class CharacterAgent:
         elif 'cannot use auto-farm while in a party' in lower:
             self._err_autofarm_in_party(payload)
 
-    def _handle_game_state(self, payload: dict):
-        """Full game state on connect — character, stats, zone, players."""
+    def _apply_game_state_basics(self, payload):
         char = payload.get('character', {})
-
-        # Character basics
         self.char_class = char.get('class', self.char_class)
         self.level = char.get('level', self.level)
         self.hp = char.get('hp', self.hp)
@@ -653,95 +650,88 @@ class CharacterAgent:
         elif self.current_zone_id is not None:
             self.current_zone_id = int(self.current_zone_id)
         self.is_dead = char.get('hp', 0) <= 0
-
-        # Base stats
         stats = payload.get('stats', {})
         if isinstance(stats, dict):
             self.attack_speed_ms = stats.get('attackSpeedMs', self.attack_speed_ms)
-
-        # Zone info
+        # Zone info — numeric zone.id only (see note in _handle_game_state).
         zone = payload.get('zone', {})
         if zone:
             zid = zone.get('id')
-            # CRITICAL (2026-08-04 travel-loop root cause): the server's
-            # game_state `zone.id` is sometimes the zone NAME STRING (e.g.
-            # "Gludios") instead of the numeric id — sent while the character
-            # is physically in a hunting ground (64188). Assigning the string
-            # clobbers current_zone_id → every zone comparison fails →
-            # endless "Traveling to 64188" re-travel → manual farm 0-kill loop
-            # (observed 15-min run + 90s capture). char.currentZoneId (set
-            # above from payload.character) holds the correct numeric zone, so
-            # only apply zone.id when it's numeric; otherwise keep it.
             if isinstance(zid, int) or (isinstance(zid, str) and zid.isdigit()):
                 self.current_zone_id = int(zid)
 
-        # Mark connected + log progression
+    def _run_connect_progression(self):
+        """REST-driven connect-time upgrades (first game_state only)."""
+        self.fetch_inventory()  # Populates equipped_gear for weapon checks
+        # Never leave an upgrade in the bag — equip the best weapon by class
+        # stat BEFORE filtering skills, so dagger/bow-gated skills get
+        # included in the rotation when a qualifying weapon is equipped.
+        self._auto_equip_best_weapon()
+        self.fetch_inventory()  # refresh after equip
+        # 2026-08-05: continuous gold pooling — deposit surplus to the
+        # shared warehouse / withdraw if broke, so training + crafting
+        # floors are met for every char (BuffBot needs 150k+ at Lv25).
+        # MUST run BEFORE _auto_train_skills so affordability sees the
+        # pooled gold (a broke char pulls from the pool first).
+        self._auto_pool_gold()
+        self._auto_train_skills()
+        # 2026-08-05: freshly-ascended chars get class skills added to the
+        # config with autoEnabled=FALSE — enable them so the rotation
+        # actually uses Fireball/Smite/Power Smash (BuffBot farmed without
+        # Touch of Flame power-80 until this was added).
+        self._auto_enable_class_skills()
+        self._auto_accept_quests()
+        self._claim_completed_quests()
+        # 2026-08-05: buy the best class weapon from the shop (remote buy
+        # works — no city gate) so ascended casters don't farm with swords.
+        if (self.gold or 0) > 100000:
+            self._auto_buy_best_weapon()
+            self.fetch_inventory()
+        # 2026-08-05: Magic Crystal is shop-buyable (1,081g each) — the
+        # Mithril-tier craft ladder is now reachable. Craft the best class
+        # weapon (Crystal-Woven Staff / Mithril Greatsword) when gold is
+        # comfortable. Runs before talismans (weapons > 24h buffs).
+        if (self.gold or 0) > 400000:
+            self._auto_craft_best_weapon()
+            self.fetch_inventory()
+        # 2026-08-05: talismans are crafted 24h buffs (+3%/+6% class stat).
+        # Craft on connect when the slot is unlocked, gold is comfortable,
+        # and none is currently worn (daily upkeep, verified live).
+        if (self.gold or 0) > 250000:
+            self._auto_craft_talisman()
+        # Upgrade armor from the shop if gold is comfortable (50% budget;
+        # keeps crafting/training economy alive). 2026-08-04: ShieldBot was
+        # farming in starter Leather (p_def 8) and dying — full Steel set
+        # (p_def ~115 total) took him 1276 → 1416 effective HP.
+        if (self.gold or 0) > 200000:
+            self._auto_buy_gear_upgrades()
+            self.fetch_inventory()
+        self._load_skills_from_rest()
+        # Pre-filter skills based on current weapon — removes skills that
+        # require weapons we don't have, so _use_best_skill doesn't waste
+        # ticks iterating through unusable skills.
+        self._filter_skills_by_weapon()
+        # Track initial zone as potential hunting zone (only on first connect)
+        self._save_hunting_zone(self.current_zone_id)
+
+    def _run_reconnect_skill_refetch(self):
+        self.fetch_inventory()
+        self._load_skills_from_rest()
+        self._filter_skills_by_weapon()
+
+    def _handle_game_state(self, payload: dict):
+        """Full game state on connect — character, stats, zone, players."""
+        self._apply_game_state_basics(payload)
         if not self.session_start:
             self.session_start = time.time()
             self.analytics.char_connected(self.char_id, self.name, self.current_zone_id, self.gold)
             self._log_progression('connect', f'Lv{self.level} in zone {self.current_zone_id}')
-            # Fetch skills, gear, and inventory from REST
-            self.fetch_inventory()  # Populates equipped_gear for weapon checks
-            # Never leave an upgrade in the bag — equip the best weapon by class
-            # stat BEFORE filtering skills, so dagger/bow-gated skills get
-            # included in the rotation when a qualifying weapon is equipped.
-            self._auto_equip_best_weapon()
-            self.fetch_inventory()  # refresh after equip
-            # 2026-08-05: continuous gold pooling — deposit surplus to the
-            # shared warehouse / withdraw if broke, so training + crafting
-            # floors are met for every char (BuffBot needs 150k+ at Lv25).
-            # MUST run BEFORE _auto_train_skills so affordability sees the
-            # pooled gold (a broke char pulls from the pool first).
-            self._auto_pool_gold()
-            # Train affordable skills + claim completed quest rewards once at
-            # connect (2026-08-04 progression wiring — cheap high-ROI upgrades).
-            self._auto_train_skills()
-            # 2026-08-05: freshly-ascended chars get class skills added to the
-            # config with autoEnabled=FALSE — enable them so the rotation
-            # actually uses Fireball/Smite/Power Smash (BuffBot farmed without
-            # Touch of Flame power-80 until this was added).
-            self._auto_enable_class_skills()
-            self._auto_accept_quests()
-            self._claim_completed_quests()
-            # 2026-08-05: buy the best class weapon from the shop (remote buy
-            # works — no city gate) so ascended casters don't farm with swords.
-            if (self.gold or 0) > 100000:
-                self._auto_buy_best_weapon()
-                self.fetch_inventory()
-            # 2026-08-05: Magic Crystal is shop-buyable (1,081g each) — the
-            # Mithril-tier craft ladder is now reachable. Craft the best class
-            # weapon (Crystal-Woven Staff / Mithril Greatsword) when gold is
-            # comfortable. Runs before talismans (weapons > 24h buffs).
-            if (self.gold or 0) > 400000:
-                self._auto_craft_best_weapon()
-                self.fetch_inventory()
-            # 2026-08-05: talismans are crafted 24h buffs (+3%/+6% class stat).
-            # Craft on connect when the slot is unlocked, gold is comfortable,
-            # and none is currently worn (daily upkeep, verified live).
-            if (self.gold or 0) > 250000:
-                self._auto_craft_talisman()
-            # Upgrade armor from the shop if gold is comfortable (50% budget;
-            # keeps crafting/training economy alive). 2026-08-04: ShieldBot was
-            # farming in starter Leather (p_def 8) and dying — full Steel set
-            # (p_def ~115 total) took him 1276 → 1416 effective HP.
-            if (self.gold or 0) > 200000:
-                self._auto_buy_gear_upgrades()
-                self.fetch_inventory()
-            self._load_skills_from_rest()
-            # Pre-filter skills based on current weapon — removes skills that
-            # require weapons we don't have, so _use_best_skill doesn't waste
-            # ticks iterating through unusable skills.
-            self._filter_skills_by_weapon()
-            # Track initial zone as potential hunting zone (only on first connect)
-            self._save_hunting_zone(self.current_zone_id)
+            self._run_connect_progression()
         elif not self.skills or not self.auto_config:
             # Skills missing after reconnect (WS disconnected before game_state
             # loaded skills on first connect). Re-fetch so combat AI can fire.
-            self.fetch_inventory()
-            self._load_skills_from_rest()
-            self._filter_skills_by_weapon()
+            self._run_reconnect_skill_refetch()
 
-    
     def _handle_stats_update(self, payload=None):
         self.hp = payload.get('hp', self.hp)
         self.max_hp = payload.get('maxHp', self.max_hp)
