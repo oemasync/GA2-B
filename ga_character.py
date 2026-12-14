@@ -910,6 +910,12 @@ class CharacterAgent:
             'online': m.get('online', False),
         }
 
+    def _party_members_from_payload(self, payload):
+        for m in payload.get('members', []):
+            cid = m.get('characterId')
+            if cid:
+                self.party_members[cid] = self._member_snapshot(m)
+
     def _handle_party_event(self, msg_type=None, payload=None):
         """Handle party-related WS events."""
         if msg_type == 'party:invite_received':
@@ -923,19 +929,13 @@ class CharacterAgent:
         elif msg_type == 'party:joined':
             self.is_in_party = True
             self.party_id = payload.get('partyId')
-            for m in payload.get('members', []):
-                cid = m.get('characterId')
-                if cid:
-                    self.party_members[cid] = self._member_snapshot(m)
+            self._party_members_from_payload(payload)
             self.analytics.log(f"[{self.name}] Joined party {self.party_id}")
             self.party_joined.set()
         elif msg_type == 'party:update':
             self.party_id = payload.get('partyId')
             self.is_in_party = True
-            for m in payload.get('members', []):
-                cid = m.get('characterId')
-                if cid:
-                    self.party_members[cid] = self._member_snapshot(m)
+            self._party_members_from_payload(payload)
             self.party_joined.set()
         elif msg_type == 'party:member_joined':
             cid = payload.get('characterId')
@@ -3727,69 +3727,56 @@ class CharacterAgent:
             self.analytics.log(f"[{self.name}] auto-craft weapon failed: {e}")
             return 0
 
+    def _talisman_worn(self):
+        return any((it.get('equippedSlot') or it.get('itemSlot')) == 'talisman_1'
+                   for it in self.equipped_gear or [])
+
+    def _talisman_recipe(self, stat_name, tier):
+        recipes = self.rest.get('/api/crafting/recipes') or []
+        want = f'Talisman of {stat_name} - Tier {tier}'
+        return next((rec for rec in recipes
+                     if (rec.get('resultItemName') or '') == want), None)
+
+    def _talisman_craft_and_equip(self, target, stat_name, tier):
+        res = self.rest.post(PATH_CRAFTING_CRAFT, {
+            'characterId': self.char_id,
+            'recipeId': target.get('id'),
+            'quantity': 1})
+        if not (isinstance(res, dict) and res.get('resultItemName')):
+            self.analytics.log(f"[{self.name}] talisman craft failed: {res}")
+            return 0
+        self.gold = res.get('newGold', self.gold)
+        self.fetch_inventory()
+        for bag_it in self.inventory or []:
+            if (bag_it.get('itemName') == f'Talisman of {stat_name} - Tier {tier}'
+                    and not bag_it.get('equipped')):
+                eq = self.equip_item(bag_it.get('id'))
+                self.analytics.log(f"[{self.name}] 🧿 Equipped {bag_it.get('itemName')} "
+                                   f"(+{3 if tier == 1 else 6}% {stat_name.lower()}, 24h) {eq}")
+                break
+        return 1
+
     def _auto_craft_talisman(self, budget_floor=250000):
-        """Craft + equip the class-appropriate talisman (24h buff, +3%/+6% stat).
-
-        Discovery (2026-08-05, verified live): talismanSlot1Unlocked=True on
-        all 3 chars after claiming Trial of Ascendancy (quest 3). Talismans
-        are CRAFTED (not bought): Tier 1 = 100k gold + Magical Shard x1,
-        Tier 2 = 250k + Dark Crystal x1 + Magical Shard x1, Tier 3 = 1M +
-        Stone of Purity. They last 24h while equipped (instanceMetadata
-        remaining_seconds=86400) then drain — a daily upkeep buff.
-
-        Class stat mapping (from item effectJson): Sorcery=m_atk (casters),
-        Might=p_atk (physical), Life=max_hp, Iron=p_def, Warding=m_def,
-        Wisdom=max_mp, Restoration=regen. This crafts the highest affordable
-        tier of the class stat, only when the slot is unlocked, no talisman
-        is currently equipped, and gold exceeds the floor (so the farm
-        economy isn't starved — crafting runs at connect).
-
-        Verified flow: POST /api/crafting/craft {characterId, recipeId,
-        quantity} works REMOTELY from a hunting zone → item lands in bag →
-        POST /api/inventory/{cid}/equip {inventoryId} → 24h buff active.
-        """
+        """Craft + equip the class-stat talisman (+3%/+6%, 24h) when the slot
+        is unlocked, none is worn, and gold exceeds the floor."""
         try:
             st = self.rest.get(f'/api/game/state/{self.char_id}')
             char = (st or {}).get('character') or {}
             if not char.get('talismanSlot1Unlocked'):
                 return 0
             self.fetch_inventory()
-            for it in self.equipped_gear or []:
-                if (it.get('equippedSlot') or it.get('itemSlot')) == 'talisman_1':
-                    return 0  # already wearing one
+            if self._talisman_worn():
+                return 0  # already wearing one
             if (self.gold or 0) < budget_floor:
                 return 0
-            CASTER = CASTER_CLASSES
-            is_caster = getattr(self, 'char_class', '') in CASTER
+            is_caster = getattr(self, 'char_class', '') in CASTER_CLASSES
             stat_name = 'Sorcery' if is_caster else 'Might'
             # Choose highest affordable tier: T2 (250k, +6%) if rich, else T1.
             tier = 2 if (self.gold or 0) >= budget_floor + 150000 else 1
-            recipes = self.rest.get('/api/crafting/recipes') or []
-            target = None
-            for rec in recipes:
-                nm = rec.get('resultItemName') or ''
-                if nm == f'Talisman of {stat_name} - Tier {tier}':
-                    target = rec
-                    break
+            target = self._talisman_recipe(stat_name, tier)
             if not target:
                 return 0
-            res = self.rest.post(PATH_CRAFTING_CRAFT, {
-                'characterId': self.char_id,
-                'recipeId': target.get('id'),
-                'quantity': 1})
-            if not (isinstance(res, dict) and res.get('resultItemName')):
-                self.analytics.log(f"[{self.name}] talisman craft failed: {res}")
-                return 0
-            self.gold = res.get('newGold', self.gold)
-            self.fetch_inventory()
-            for bag_it in self.inventory or []:
-                if (bag_it.get('itemName') == f'Talisman of {stat_name} - Tier {tier}'
-                        and not bag_it.get('equipped')):
-                    eq = self.equip_item(bag_it.get('id'))
-                    self.analytics.log(f"[{self.name}] 🧿 Equipped {bag_it.get('itemName')} "
-                                       f"(+{3 if tier == 1 else 6}% {stat_name.lower()}, 24h) {eq}")
-                    break
-            return 1
+            return self._talisman_craft_and_equip(target, stat_name, tier)
         except Exception as e:
             self.analytics.log(f"[{self.name}] auto-talisman failed: {e}")
             return 0
