@@ -46,49 +46,7 @@ def _pid_alive(pid):
     return True
 
 
-async def main():
-    # ─────────────────────────────────────────────────
-    # 0a. CRON LOCK WATCHDOG — Remove stale .tick.lock
-    #     Prevents cron scheduler deadlock (pitfall #22).
-    #     The lock file blocks ALL cron jobs, including this brain.
-    # ─────────────────────────────────────────────────
-    lockfile = os.path.expanduser('~/.hermes/cron/.tick.lock')
-    if os.path.exists(lockfile):
-        try:
-            age = time.time() - os.path.getmtime(lockfile)
-            if age > 300:  # 5 min stale
-                os.remove(lockfile)
-                print(f"  🐕 Removed stale .tick.lock (age: {int(age)}s)")
-        except OSError:
-            pass
-
-    state = State()
-
-    # Login
-    if not state.login():
-        print("LOGIN FAILED")
-        sys.exit(1)
-
-    # Load world data
-    try:
-        state.load_world()
-    except Exception as e:
-        print(f"WORLD LOAD FAILED: {e}")
-        sys.exit(1)
-
-    # Load characters
-    try:
-        chars = state.load_chars()
-    except Exception as e:
-        print(f"CHAR LOAD FAILED: {e}")
-        sys.exit(1)
-
-    # Build zone name lookup
-    znames = {}
-    for c in chars:
-        znames[c['currentZoneId']] = state.get_zone_name(c['currentZoneId'])
-
-    # ─────────────────────────────────────────────────
+async def _supervise_daemon(state, chars):
     # 0. SUPERVISE AUTO-FARM SUPERVISOR (was: combat daemon)
     # ─────────────────────────────────────────────────
     # The manual-party combat daemon is DEAD since the 1-WS-per-account server
@@ -134,6 +92,9 @@ async def main():
         print(f"  ✅ Supervisor/daemon running (PID {pid})")
 
     # ─────────────────────────────────────────────────
+
+
+def _status_report(state, chars):
     # 1. CHARACTER STATUS REPORT
     # ─────────────────────────────────────────────────
     state.log("═" * 50)
@@ -265,6 +226,9 @@ async def main():
     state.log(f"\n💰 TOTAL GOLD: {state.total_gold:,}g")
 
     # ─────────────────────────────────────────────────
+
+
+def _gear_checks(state, chars):
     # 2. AUTO-EQUIP MISSING/BETTER WEAPONS
     # ─────────────────────────────────────────────────
     state.log("")
@@ -461,6 +425,9 @@ async def main():
                 state.log(f"  🛡️ Next armor: {next_set['name']} (P.Def +{pdef_gain}, {next_set['price']:,}g) — 💰 {pct}% ({short:,}g more){bonus_str}")
 
     # ─────────────────────────────────────────────────
+
+
+def _warehouse_pooling(state, chars):
     # 2b. WAREHOUSE & GOLD POOLING
     # ─────────────────────────────────────────────────
     state.log("")
@@ -591,6 +558,9 @@ async def main():
                     state.log(f"     → FAILED: {e.code} {body}")
 
     # ─────────────────────────────────────────────────
+
+
+def _auction_house(state, chars):
     # 2c. AUCTION HOUSE
     # ─────────────────────────────────────────────────
     state.log("")
@@ -699,6 +669,9 @@ async def main():
             pass
 
     # ─────────────────────────────────────────────────
+
+
+def _crafting_materials(state, chars):
     # 2d. CRAFTING & MATERIALS
     # ─────────────────────────────────────────────────
     state.log("")
@@ -809,13 +782,9 @@ async def main():
         state.log("  No crafting materials found (keep farming!)")
 
     # ─────────────────────────────────────────────────
-    # 3. ZONE PROGRESSION
-    # ─────────────────────────────────────────────────
-    state.log("")
-    state.log("═" * 50)
-    state.log("ZONE PROGRESSION")
-    state.log("─" * 50)
 
+
+async def _plan_zone_travels(state, chars):
     travels = []
     for c in chars:
         try:
@@ -885,55 +854,74 @@ async def main():
             state.log(f"  ⚠️ Error checking {cname}: {e}")
             continue
 
-    # ══════════════════════════════════════════════
-    # FLUSH REPORT BEFORE TRAVEL (in case travel blocks)
-    # ══════════════════════════════════════════════
-    print("\n".join(state.lines))
-    sys.stdout.flush()
-    state.lines = []
+    return travels
 
-    # Execute travels (1 hop per cycle, 1 char per cycle, max 20s timeout)
-    if travels:
-        try:
-            import websockets
-            has_ws = True
-        except ImportError:
-            has_ws = False
-            print("  ⚠️ websockets not installed — can't travel")
+    return travels
 
-        travel = travels[0]
-        char_id = travel['char_id']
-        char_name = travel['char_name']
-        path = travel['path']
-        target_zid = travel['target']
 
-        if len(path) > 1:
-            next_hop = path[1]  # First hop from current position
-            next_name = state.get_zone_name(next_hop)
-            hop_name = state.get_zone_name(target_zid)
-            print(f"\n  🚀 Travel: {char_name} → {next_name} (hop 1/{len(path)-1} to {hop_name})")
-            sys.stdout.flush()
-            if has_ws:
-                result = await ws_travel(state.token, char_id, next_hop)
-                if result is True:
-                    print(f"     ✅ Arrived at {next_name}")
-                elif isinstance(result, str) and "timed out" in result:
-                    print("     ⚠️ Travel timed out, retry next cycle")
-                elif isinstance(result, str):
-                    print(f"     ⚠️ {result}")
-                elif result is False:
-                    print("     ⚠️ Travel failed (unknown), retry next cycle")
-            else:
-                print("     ⚠️ websockets not installed")
-            sys.stdout.flush()
+async def _execute_zone_travel(state, travels):
+        # ══════════════════════════════════════════════
+        # FLUSH REPORT BEFORE TRAVEL (in case travel blocks)
+        # ══════════════════════════════════════════════
+        print("\n".join(state.lines))
+        sys.stdout.flush()
+        state.lines = []
 
-        if len(travels) > 1:
-            print(f"  ⏳ {len(travels)-1} more character(s) queued for travel next cycles")
-            sys.stdout.flush()
-    else:
-        print("")
+        # Execute travels (1 hop per cycle, 1 char per cycle, max 20s timeout)
+        if travels:
+            try:
+                import websockets
+                has_ws = True
+            except ImportError:
+                has_ws = False
+                print("  ⚠️ websockets not installed — can't travel")
 
-    # ─────────────────────────────────────────────────
+            travel = travels[0]
+            char_id = travel['char_id']
+            char_name = travel['char_name']
+            path = travel['path']
+            target_zid = travel['target']
+
+            if len(path) > 1:
+                next_hop = path[1]  # First hop from current position
+                next_name = state.get_zone_name(next_hop)
+                hop_name = state.get_zone_name(target_zid)
+                print(f"\n  🚀 Travel: {char_name} → {next_name} (hop 1/{len(path)-1} to {hop_name})")
+                sys.stdout.flush()
+                if has_ws:
+                    result = await ws_travel(state.token, char_id, next_hop)
+                    if result is True:
+                        print(f"     ✅ Arrived at {next_name}")
+                    elif isinstance(result, str) and "timed out" in result:
+                        print("     ⚠️ Travel timed out, retry next cycle")
+                    elif isinstance(result, str):
+                        print(f"     ⚠️ {result}")
+                    elif result is False:
+                        print("     ⚠️ Travel failed (unknown), retry next cycle")
+                else:
+                    print("     ⚠️ websockets not installed")
+                sys.stdout.flush()
+
+            if len(travels) > 1:
+                print(f"  ⏳ {len(travels)-1} more character(s) queued for travel next cycles")
+                sys.stdout.flush()
+        else:
+            print("")
+
+        # ─────────────────────────────────────────────────
+
+
+
+async def _zone_progression(state, chars):
+    state.log("")
+    state.log("═" * 50)
+    state.log("ZONE PROGRESSION")
+    state.log("─" * 50)
+    travels = await _plan_zone_travels(state, chars)
+    await _execute_zone_travel(state, travels)
+
+
+def _quest_status(state, chars):
     # 4. QUEST STATUS
     # ─────────────────────────────────────────────────
     state.log("")
@@ -1008,6 +996,9 @@ async def main():
                 state.log(f"     Available: {', '.join(av_names)}")
 
     # ─────────────────────────────────────────────────
+
+
+def _party_quest(state, chars):
     # 5. PARTY QUEST NOTIFICATION
     # ─────────────────────────────────────────────────
     state.log("")
@@ -1044,6 +1035,9 @@ async def main():
         state.log("  No party quests active (all solo farming)")
 
     # ══════════════════════════════════════════════
+
+
+def _skill_rotation(state, chars):
     # 5b. SKILL ROTATION MANAGEMENT
     # ══════════════════════════════════════════════
     state.log("")
@@ -1159,6 +1153,9 @@ async def main():
             state.log(f"  ✅ {name}: rotation optimal ({len(optimal)} skills)")
 
     # ══════════════════════════════════════════════
+
+
+def _boss_ascend_bags(state, chars):
     # 6. BOSS & RAID TRACKING
     # ══════════════════════════════════════════════
     state.log("")
@@ -1264,7 +1261,62 @@ async def main():
     state.log("")
     state.log("═" * 50)
 
-    # Flush report
+
+
+async def main():
+    # ─────────────────────────────────────────────────
+    # 0a. CRON LOCK WATCHDOG — Remove stale .tick.lock
+    #     Prevents cron scheduler deadlock (pitfall #22).
+    #     The lock file blocks ALL cron jobs, including this brain.
+    # ─────────────────────────────────────────────────
+    lockfile = os.path.expanduser('~/.hermes/cron/.tick.lock')
+    if os.path.exists(lockfile):
+        try:
+            age = time.time() - os.path.getmtime(lockfile)
+            if age > 300:  # 5 min stale
+                os.remove(lockfile)
+                print(f"  🐕 Removed stale .tick.lock (age: {int(age)}s)")
+        except OSError:
+            pass
+
+    state = State()
+
+    # Login
+    if not state.login():
+        print("LOGIN FAILED")
+        sys.exit(1)
+
+    # Load world data
+    try:
+        state.load_world()
+    except Exception as e:
+        print(f"WORLD LOAD FAILED: {e}")
+        sys.exit(1)
+
+    # Load characters
+    try:
+        chars = state.load_chars()
+    except Exception as e:
+        print(f"CHAR LOAD FAILED: {e}")
+        sys.exit(1)
+
+    # Build zone name lookup
+    znames = {}
+    for c in chars:
+        znames[c['currentZoneId']] = state.get_zone_name(c['currentZoneId'])
+
+    # ─────────────────────────────────────────────────
+    await _supervise_daemon(state, chars)
+    _status_report(state, chars)
+    _gear_checks(state, chars)
+    _warehouse_pooling(state, chars)
+    _auction_house(state, chars)
+    _crafting_materials(state, chars)
+    await _zone_progression(state, chars)
+    _quest_status(state, chars)
+    _party_quest(state, chars)
+    _skill_rotation(state, chars)
+    _boss_ascend_bags(state, chars)
     print("\n".join(state.lines))
 
 
