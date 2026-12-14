@@ -228,14 +228,119 @@ def _status_report(state, chars):
     # ─────────────────────────────────────────────────
 
 
+def _gear_weapon_equip(state, c, cls, name, cid, bag, equipped, weapon, wpn_stats, has_weapon):
+    """Bag-weapon auto-equip for one char. Returns (current_matk, current_patk)."""
+    bag_staves, bag_swords = [], []
+    for item in bag:
+        iname = item.get('itemName', '').lower()
+        try:
+            stats = json.loads(item.get('statsJson', '{}'))
+        except Exception:
+            stats = {}
+        if 'staff' in iname and cls == 'wizard':
+            bag_staves.append((stats.get('m_atk', 0), item))
+        elif ('sword' in iname or 'dagger' in iname) and cls == 'fighter':
+            bag_swords.append((stats.get('p_atk', 0), item))
+    current_matk = wpn_stats.get('m_atk', 0)
+    current_patk = wpn_stats.get('p_atk', 0)
+    if cls == 'wizard':
+        if bag_staves:
+            best = max(bag_staves, key=lambda x: x[0])
+            if best[0] > current_matk:
+                inv_id = best[1]['id']
+                state.log(f"  ⚡ {name}: equipping {best[1]['itemName']} (M.Atk {best[0]} > {current_matk}) from bag")
+                try:
+                    result = api_post(f'/api/inventory/{cid}/equip', {"inventoryId": inv_id}, state.token)
+                    state.log(f"     → {result.get('status', 'failed')}")
+                    current_matk = best[0]
+                except Exception as e:
+                    state.log(f"     → equip failed: {e}")
+        if not has_weapon and not bag_staves:
+            state.log(f"  ⚠️ {name}: NO WEAPON EQUIPPED")
+        if 'greatsword' in weapon.lower() or 'sword' in weapon.lower():
+            state.log(f"  ⚠️ {name}: using {weapon}! Needs a staff (wizard)")
+    elif cls == 'fighter':
+        if bag_swords:
+            best = max(bag_swords, key=lambda x: x[0])
+            if best[0] > current_patk:
+                inv_id = best[1]['id']
+                state.log(f"  ⚡ {name}: equipping {best[1]['itemName']} (P.Atk {best[0]} > {current_patk}) from bag")
+                try:
+                    result = api_post(f'/api/inventory/{cid}/equip', {"inventoryId": inv_id}, state.token)
+                    state.log(f"     → {result.get('status', 'failed')}")
+                    current_patk = best[0]
+                except Exception as e:
+                    state.log(f"     → equip failed: {e}")
+    return current_matk, current_patk
+
+
+def _gear_accessories(state, c, cls, name, cid, bag, equipped):
+    bag_rings, bag_amulets = [], []
+    for item in bag:
+        iname = item.get('itemName', '').lower()
+        if 'ring' in iname:
+            bag_rings.append(item)
+        elif 'amulet' in iname:
+            bag_amulets.append(item)
+    acc_slots = {'ring1': equipped.get('ring1'), 'ring2': equipped.get('ring2'), 'amulet': equipped.get('amulet')}
+    empty_slots = [s for s, v in acc_slots.items() if not v]
+    filled_slots = [s for s, v in acc_slots.items() if v]
+    ring_slots_empty = [s for s in ['ring1', 'ring2'] if s in empty_slots]
+    for ring in bag_rings:
+        if not ring_slots_empty:
+            break
+        slot = ring_slots_empty.pop(0)
+        state.log(f"  💍 {name}: equipping {ring.get('itemName', 'Ring')} to {slot}")
+        try:
+            result = api_post(f'/api/inventory/{cid}/equip', {"inventoryId": ring['id']}, state.token)
+            state.log(f"     → {result.get('status', 'failed')}")
+        except Exception as e:
+            state.log(f"     → equip failed: {e}")
+    if 'amulet' in empty_slots:
+        for amulet in bag_amulets:
+            state.log(f"  📿 {name}: equipping {amulet.get('itemName', 'Amulet')} to amulet")
+            try:
+                result = api_post(f'/api/inventory/{cid}/equip', {"inventoryId": amulet['id']}, state.token)
+                state.log(f"     → {result.get('status', 'failed')}")
+            except Exception as e:
+                state.log(f"     → equip failed: {e}")
+            break
+    if not any(s in filled_slots for s in ['ring1', 'ring2']):
+        bonus = "+3 M.Atk" if cls == 'wizard' else "+3 P.Atk"
+        state.log(f"  💡 Silver Ring ({bonus}, ~19K) — open ring slot")
+    if 'amulet' not in filled_slots:
+        state.log("  💡 Silver Amulet (+3 M.Def/P.Def, ~18K) — open amulet slot")
+
+
+def _gear_armor_suggestion(state, c, cls, lv, equipped, name):
+    armor_set = c.get('_armor_set', '')
+    astats = c.get('_armor_stats', {})
+    current_pdef = astats.get('pdef', 0)
+    armor_class = cls
+    if cls == 'fighter':
+        body = equipped.get('body', {})
+        if body.get('armorClass', '') == 'heavy':
+            armor_class = 'tank'
+    upgrades = state.find_armor_upgrade(armor_class, current_pdef, lv)
+    if upgrades:
+        next_set = upgrades[0]
+        pdef_gain = next_set.get('pdef', 0) - current_pdef
+        bonus = next_set.get('bonus', '')
+        bonus_str = f" — {bonus}" if bonus else ""
+        char_gold = c.get('gold', 0)
+        if char_gold >= next_set['price']:
+            state.log(f"  🛡️ Next armor: {next_set['name']} (P.Def +{pdef_gain}, {next_set['price']:,}g) — ✅ can buy{bonus_str}")
+        else:
+            short = next_set['price'] - char_gold
+            pct = int(char_gold / next_set['price'] * 100) if next_set['price'] else 0
+            state.log(f"  🛡️ Next armor: {next_set['name']} (P.Def +{pdef_gain}, {next_set['price']:,}g) — 💰 {pct}% ({short:,}g more){bonus_str}")
+
+
 def _gear_checks(state, chars):
-    # 2. AUTO-EQUIP MISSING/BETTER WEAPONS
-    # ─────────────────────────────────────────────────
     state.log("")
     state.log("═" * 50)
     state.log("GEAR CHECKS")
     state.log("─" * 50)
-
     for c in chars:
         cid = c['id']
         name = c['name']
@@ -245,72 +350,10 @@ def _gear_checks(state, chars):
         weapon = c.get('_weapon', 'NONE')
         wpn_stats = c.get('_weapon_stats', {})
         inv_data = c.get('_inv', {})
-
         weapon_slot = equipped.get('main_hand') or equipped.get('two_hand')
         has_weapon = weapon_slot is not None and weapon != 'NONE'
-
-        # Check bag for better weapons
         bag = inv_data.get('bag', [])
-        bag_staves = []
-        bag_swords = []
-
-        for item in bag:
-            iname = item.get('itemName', '').lower()
-            if 'staff' in iname and cls == 'wizard':
-                stats = {}
-                try:
-                    stats = json.loads(item.get('statsJson', '{}'))
-                except Exception:
-                    pass
-                bag_staves.append((stats.get('m_atk', 0), item))
-            elif ('sword' in iname or 'dagger' in iname) and cls == 'fighter':
-                stats = {}
-                try:
-                    stats = json.loads(item.get('statsJson', '{}'))
-                except Exception:
-                    pass
-                bag_swords.append((stats.get('p_atk', 0), item))
-
-        current_matk = wpn_stats.get('m_atk', 0)
-        current_patk = wpn_stats.get('p_atk', 0)
-
-        # Check if weapon is in bag and better than equipped
-        if cls == 'wizard':
-            if bag_staves:
-                # Find best staff in bag
-                best = max(bag_staves, key=lambda x: x[0])
-                if best[0] > current_matk:
-                    inv_id = best[1]['id']
-                    state.log(f"  ⚡ {name}: equipping {best[1]['itemName']} (M.Atk {best[0]} > {current_matk}) from bag")
-                    try:
-                        result = api_post(f'/api/inventory/{cid}/equip', {"inventoryId": inv_id}, state.token)
-                        state.log(f"     → {result.get('status', 'failed')}")
-                        # Update current matk
-                        current_matk = best[0]
-                    except Exception as e:
-                        state.log(f"     → equip failed: {e}")
-
-            if not has_weapon and not bag_staves:
-                state.log(f"  ⚠️ {name}: NO WEAPON EQUIPPED")
-
-            # Weapon mismatch check
-            if 'greatsword' in weapon.lower() or 'sword' in weapon.lower():
-                state.log(f"  ⚠️ {name}: using {weapon}! Needs a staff (wizard)")
-
-        elif cls == 'fighter':
-            if bag_swords:
-                best = max(bag_swords, key=lambda x: x[0])
-                if best[0] > current_patk:
-                    inv_id = best[1]['id']
-                    state.log(f"  ⚡ {name}: equipping {best[1]['itemName']} (P.Atk {best[0]} > {current_patk}) from bag")
-                    try:
-                        result = api_post(f'/api/inventory/{cid}/equip', {"inventoryId": inv_id}, state.token)
-                        state.log(f"     → {result.get('status', 'failed')}")
-                        current_patk = best[0]
-                    except Exception as e:
-                        state.log(f"     → equip failed: {e}")
-
-        # Weapon upgrade suggestions
+        current_matk, current_patk = _gear_weapon_equip(state, c, cls, name, cid, bag, equipped, weapon, wpn_stats, has_weapon)
         char_gold = c.get('gold', 0)
         if cls == 'wizard':
             upgrades = state.find_weapon_upgrade(cls, current_matk, 0, lv)
@@ -318,113 +361,22 @@ def _gear_checks(state, chars):
                 next_wpn = upgrades[0]
                 if next_wpn['price'] > 0:
                     pct = char_gold / next_wpn['price'] * 100
-                    if char_gold >= next_wpn['price']:
-                        status = f"✅ can buy ({char_gold:,}g available)"
-                    else:
-                        short = next_wpn['price'] - char_gold
-                        status = f"💰 {pct:.0f}% ({short:,}g more needed)"
+                    status = f"✅ can buy ({char_gold:,}g available)" if char_gold >= next_wpn['price'] else f"💰 {pct:.0f}% ({next_wpn['price'] - char_gold:,}g more needed)"
                     state.log(f"  💡 Next upgrade: {next_wpn['name']} (M.Atk {next_wpn['matk']}, {next_wpn['price']:,}g) — {status}")
             else:
                 state.log("  ✅ Best-in-slot weapon for current level")
-
         elif cls == 'fighter':
             upgrades = state.find_weapon_upgrade(cls, 0, current_patk, lv)
             if upgrades:
                 next_wpn = upgrades[0]
                 if next_wpn['price'] > 0:
                     pct = char_gold / next_wpn['price'] * 100
-                    if char_gold >= next_wpn['price']:
-                        status = f"✅ can buy ({char_gold:,}g available)"
-                    else:
-                        short = next_wpn['price'] - char_gold
-                        status = f"💰 {pct:.0f}% ({short:,}g more needed)"
+                    status = f"✅ can buy ({char_gold:,}g available)" if char_gold >= next_wpn['price'] else f"💰 {pct:.0f}% ({next_wpn['price'] - char_gold:,}g more needed)"
                     state.log(f"  💡 Next upgrade: {next_wpn['name']} (P.Atk {next_wpn['patk']}, {next_wpn['price']:,}g) — {status}")
             else:
                 state.log("  ✅ Best-in-slot weapon for current level")
-
-        # ──────────────────────────────────
-        # ACCESSORY AUTO-EQUIP
-        # ──────────────────────────────────
-        bag_rings = []
-        bag_amulets = []
-        for item in bag:
-            iname = item.get('itemName', '').lower()
-            if 'ring' in iname:
-                bag_rings.append(item)
-            elif 'amulet' in iname:
-                bag_amulets.append(item)
-
-        acc_slots = {'ring1': equipped.get('ring1'), 'ring2': equipped.get('ring2'), 'amulet': equipped.get('amulet')}
-        empty_slots = [s for s, v in acc_slots.items() if not v]
-        filled_slots = [s for s, v in acc_slots.items() if v]
-
-        # Equip rings to empty ring slots
-        ring_slots_empty = [s for s in ['ring1', 'ring2'] if s in empty_slots]
-        for ring in bag_rings:
-            if not ring_slots_empty:
-                break
-            slot = ring_slots_empty.pop(0)
-            inv_id = ring['id']
-            rname = ring.get('itemName', 'Ring')
-            state.log(f"  💍 {name}: equipping {rname} to {slot}")
-            try:
-                result = api_post(f'/api/inventory/{cid}/equip', {"inventoryId": inv_id}, state.token)
-                state.log(f"     → {result.get('status', 'failed')}")
-            except Exception as e:
-                state.log(f"     → equip failed: {e}")
-
-        # Equip amulet to empty amulet slot
-        if 'amulet' in empty_slots:
-            for amulet in bag_amulets:
-                inv_id = amulet['id']
-                aname = amulet.get('itemName', 'Amulet')
-                state.log(f"  📿 {name}: equipping {aname} to amulet")
-                try:
-                    result = api_post(f'/api/inventory/{cid}/equip', {"inventoryId": inv_id}, state.token)
-                    state.log(f"     → {result.get('status', 'failed')}")
-                except Exception as e:
-                    state.log(f"     → equip failed: {e}")
-                break
-
-        # Accessory slot suggestions
-        ring_filled = any(s in filled_slots for s in ['ring1', 'ring2'])
-        amulet_filled = 'amulet' in filled_slots
-
-        if not ring_filled:
-            bonus = "+3 M.Atk" if cls == 'wizard' else "+3 P.Atk"
-            state.log(f"  💡 Silver Ring ({bonus}, ~19K) — open ring slot")
-        if not amulet_filled:
-            state.log("  💡 Silver Amulet (+3 M.Def/P.Def, ~18K) — open amulet slot")
-
-        # ──────────────────────────────────
-        # ARMOR PROGRESSION SUGGESTIONS
-        # ──────────────────────────────────
-        armor_set = c.get('_armor_set', '')
-        astats = c.get('_armor_stats', {})
-        current_pdef = astats.get('pdef', 0)
-        armor_class = cls
-        # Fighters using heavy armor are tanks
-        if cls == 'fighter':
-            body = equipped.get('body', {})
-            body_armor_class = body.get('armorClass', '')
-            if body_armor_class == 'heavy':
-                armor_class = 'tank'
-
-        upgrades = state.find_armor_upgrade(armor_class, current_pdef, lv)
-        if upgrades:
-            next_set = upgrades[0]
-            pdef_gain = next_set.get('pdef', 0) - current_pdef
-            bonus = next_set.get('bonus', '')
-            bonus_str = f" — {bonus}" if bonus else ""
-            char_gold = c.get('gold', 0)
-            if char_gold >= next_set['price']:
-                state.log(f"  🛡️ Next armor: {next_set['name']} (P.Def +{pdef_gain}, {next_set['price']:,}g) — ✅ can buy{bonus_str}")
-            else:
-                short = next_set['price'] - char_gold
-                pct = int(char_gold / next_set['price'] * 100) if next_set['price'] else 0
-                state.log(f"  🛡️ Next armor: {next_set['name']} (P.Def +{pdef_gain}, {next_set['price']:,}g) — 💰 {pct}% ({short:,}g more){bonus_str}")
-
-    # ─────────────────────────────────────────────────
+        _gear_accessories(state, c, cls, name, cid, bag, equipped)
+        _gear_armor_suggestion(state, c, cls, lv, equipped, name)
 
 
 def _warehouse_pooling(state, chars):
