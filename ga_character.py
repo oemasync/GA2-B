@@ -1602,126 +1602,104 @@ class CharacterAgent:
             return True
         return False
 
+    def _force_exit_needs_rest(self, hp_pct, mp_pct):
+        """HP/MP rest threshold with the 5% buffer and MP-emergency rule."""
+        hp_buffer = self.rest_hp_threshold + 0.05
+        if self.monsters:
+            emergency_mp = self.rest_mp_threshold * 0.5
+            return hp_pct < hp_buffer or mp_pct < emergency_mp
+        return hp_pct < hp_buffer or mp_pct < self.rest_mp_threshold
+
+    async def _force_exit_short_path(self):
+        """No-monsters fast rest: stop_attack + immediate rest send."""
+        await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
+        self._target_attack_initiated = False
+        await asyncio.sleep(2.0)
+        self.is_in_combat = False
+        self._rest_blocked_until = 0
+        self._emergency_rest_until = time.time() + 25.0
+        # Try rest immediately — keeps critical-low-HP chars from dying
+        # while the long 8.5s path processes.
+        self._last_rest_attempt = time.time()
+        await self.ws_send(MSG_COMBAT_REST, {})
+        self.is_resting = True
+        self._hp_at_rest_start = self.hp
+        self._rest_start_time = time.time()
+        self.combat_state = 'RESTING'
+        await asyncio.sleep(0.5)
+        if self.is_resting:
+            self._emergency_rest_until = time.time() + 20.0
+            return True
+        return False
+
+    async def _force_exit_long_path(self):
+        """Auto-farm toggle dance to clear stale server combat state."""
+        # Always send stop_attack — even when _target_attack_initiated
+        # is False, the server may have combat active from auto-farm
+        # (reseed toggle). Without this, server rejects combat:rest.
+        await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
+        self._target_attack_initiated = False
+        await asyncio.sleep(1.0)
+        # Use start/stop auto-farm with party-clearing pattern (same as
+        # _reseed_monsters). Raw toggle_autofarm can be silently rejected
+        # if the server has stale party state (pitfall #41), leaving
+        # combat state intact and blocking rest.
+        await self.start_autofarm()
+        await asyncio.sleep(0.5)
+        if not self.is_autofarming:
+            # Server-side party state blocks auto-farm — leave party and retry
+            self.is_in_party = False
+            self.party_members = {}
+            await self.ws_send(MSG_PARTY_LEAVE, {})
+            await asyncio.sleep(3)
+            await self.start_autofarm()
+            await asyncio.sleep(0.5)
+        await self.stop_autofarm()
+        await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
+        # ~8.5s total from first stop_attack (server combat timer expiry).
+        await asyncio.sleep(7.0)
+        self.is_in_combat = False
+        self.is_autofarming = False
+        self.monsters = []  # Clear monsters we can't fight — prevents rest-cancel loop
+        self._rest_blocked_until = 0  # Reset backoff after force-exit
+        # Set emergency grace BEFORE retry loop so the error handler
+        # skips error tracking AND backoff for rest rejections during
+        # retries. Without this, each failed retry adds an analytics
+        # error and the 10s backoff blocks retries even during the
+        # grace window.
+        self._emergency_rest_until = time.time() + 25.0
+        if await self._try_rest_once():
+            return True
+        retry_end = time.time() + 10.0
+        while time.time() < retry_end:
+            await asyncio.sleep(2.0)
+            if await self._try_rest_once():
+                return True
+        # 10s retry timeout — set backoff so subsequent ticks don't spam.
+        # Emergency grace is still active for ~7s, so the backoff guard
+        # will skip the backoff and allow an immediate retry.
+        self._rest_blocked_until = time.time() + 10.0
+        return False
+
     async def _force_exit_and_rest(self, hp_pct, mp_pct):
         """Combat force-exit rest path (extracted)."""
-        # Can't rest while in combat
+        # Can't rest while in combat: force-exit when it's stale (no
+        # monsters) so rest isn't blocked by leftover server combat state.
         if self.is_in_combat:
-            # Force-exit combat state when it's stale — no monsters to fight.
-            # The server keeps combat state active after monsters are cleared
-            # (unreliable combat:stopped event), blocking rest even when idle.
-            # Without this, HP slowly drains across reseed cycles without recovery:
-            # reseed toggle spawns monsters → they damage the character → monsters
-            # despawn but is_in_combat stays True → rest blocked → next reseed
-            # continues draining HP → accumulates from 100% to 0% over minutes.
-            # Use a 5% buffer above the threshold to pre-empt the 15-25% dead zone:
-            # at 26% HP the check `26% < 25%` fails and the character keeps fighting
-            # until 24%, then force-exits but can't complete rest before dying.
-            hp_buffer = self.rest_hp_threshold + 0.05
-            # When monsters are alive, only HP matters — low MP is fine during
-            # combat (the skill rotation already skips skills with insufficient
-            # MP). Force-exiting combat to rest at 23% MP while fighting 2
-            # monsters wastes 15s in the retry loop for zero benefit.
-            if self.monsters:
-                # MP emergency: when MP is critically low (below half of rest_mp_threshold),
-                # the character can't cast skills — auto-attack only. Force-exit combat
-                # to rest and recover MP so skills become available again.
-                emergency_mp = self.rest_mp_threshold * 0.5
-                needs_rest = hp_pct < hp_buffer or mp_pct < emergency_mp
-            else:
-                needs_rest = hp_pct < hp_buffer or mp_pct < self.rest_mp_threshold
+            needs_rest = self._force_exit_needs_rest(hp_pct, mp_pct)
             if not self.monsters:
-                # Stale combat state — no active threat. Only force-exit AND
-                # rest-try if HP/MP is actually below threshold. At high HP the
-                # rest is unnecessary and the retry loop wastes 15s of potential
-                # combat time. Just clear the stale is_in_combat flag and go.
+                # SHORT path (no active threat): skip the 8.5s toggle dance.
                 if needs_rest:
-                    # SHORT path: no monsters means no active threat. Skip the
-                    # auto-farm toggle dance (8.5s+) and just stop_attack, wait
-                    # briefly, and try rest. The long path was designed for stale
-                    # combat state where the server needs time to expire its
-                    # combat timer, but when a new monster spawns during that
-                    # 8.5s window (from reseed or party activity), the character
-                    # stands still taking damage with no way to defend.
-                    await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
-                    self._target_attack_initiated = False
-                    await asyncio.sleep(2.0)
-                    self.is_in_combat = False
-                    self._rest_blocked_until = 0
-                    self._emergency_rest_until = time.time() + 25.0
-                    # Try rest immediately — short path keeps critical-low-HP
-                    # chars from dying while the long 8.5s path processes.
-                    self._last_rest_attempt = time.time()
-                    await self.ws_send(MSG_COMBAT_REST, {})
-                    self.is_resting = True
-                    self._hp_at_rest_start = self.hp
-                    self._rest_start_time = time.time()
-                    self.combat_state = 'RESTING'
-                    await asyncio.sleep(0.5)
-                    if self.is_resting:
-                        self._emergency_rest_until = time.time() + 20.0
+                    if await self._force_exit_short_path():
                         return True
                     # Short path failed — fall through to long retry below
                 else:
                     self.is_in_combat = False
                     return False
             if needs_rest:
-                # Always send stop_attack to server — even when _target_attack_initiated
-                # is False, the server may have combat active from auto-farm (reseed
-                # toggle). Without this, server rejects combat:rest because it still
-                # thinks the character is in combat.
-                await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
-                self._target_attack_initiated = False
-                await asyncio.sleep(1.0)
-                # Use start/stop auto-farm with party-clearing pattern (same as
-                # _reseed_monsters). Raw toggle_autofarm can be silently rejected if
-                # the server has stale party state (pitfall #41), leaving combat
-                # state intact and blocking rest. By using start_autofarm + checking
-                # is_autofarming, we detect rejection and clear the party first.
-                await self.start_autofarm()
-                await asyncio.sleep(0.5)
-                if not self.is_autofarming:
-                    # Server-side party state blocks auto-farm — leave party and retry
-                    self.is_in_party = False
-                    self.party_members = {}
-                    await self.ws_send(MSG_PARTY_LEAVE, {})
-                    await asyncio.sleep(3)
-                    await self.start_autofarm()
-                    await asyncio.sleep(0.5)
-                await self.stop_autofarm()
-                # The auto-farm toggle re-entered combat state on the server.
-                # Send another stop_attack to clear it and start the combat
-                # cooldown timer fresh. Then wait long enough for the server's
-                # combat timer to expire (~6-10s from last action).
-                await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
-                await asyncio.sleep(7.0)  # ~8.5s total from first stop_attack
-
-                self.is_in_combat = False
-                self.is_autofarming = False
-                self.monsters = []  # Clear monsters we can't fight — prevents rest-cancel loop
-                self._rest_blocked_until = 0  # Reset backoff after force-exit
-                # Set emergency grace BEFORE retry loop so the error handler
-                # skips error tracking AND backoff for rest rejections during
-                # retries. Without this, each failed retry adds an analytics
-                # error and the 10s backoff at line 1944 blocks retries even
-                # during the grace window (since _emergency_rest_until was only
-                # set on rest success, which never happens if retries all fail).
-                self._emergency_rest_until = time.time() + 25.0
-
-                if await self._try_rest_once():
-                    return True
-                retry_end = time.time() + 10.0
-                while time.time() < retry_end:
-                    await asyncio.sleep(2.0)
-                    if await self._try_rest_once():
-                        return True
-                # 10s retry timeout — server never accepted rest. Set backoff so
-                # subsequent ticks don't spam retries immediately. Emergency grace
-                # is still active for ~7s (25 - 8.5 - 10), so the backoff guard
-                # at line 1949 will skip the backoff and allow an immediate retry.
-                self._rest_blocked_until = time.time() + 10.0
-                return False
-            else:
-                return False
+                return await self._force_exit_long_path()
+            return False
+        return False
 
     async def _rest_tick(self, hp_pct, mp_pct):
         """Resting-state path of _check_rest_needed. Returns True
