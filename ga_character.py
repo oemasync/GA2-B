@@ -314,7 +314,7 @@ class CharacterAgent:
             try:
                 raw = await asyncio.wait_for(self.ws.recv(), timeout=30)
                 data = json.loads(raw)
-                await self._handle_message(data)
+                self._handle_message(data)
             except asyncio.TimeoutError:
                 continue
             except websockets.exceptions.ConnectionClosed:
@@ -334,7 +334,61 @@ class CharacterAgent:
 
     
     
-    async def _handle_message(self, data: dict):
+    def _maybe_record_cast_on_attack(self, payload):
+        """Cast-completion proxy on combat:attack (extracted)."""
+        if (self._pending_skill_sid and self._pending_skill_time > 0
+                and payload.get('attackerId') == self.char_id
+                and payload.get('damageType') in ('magical', 'dot', 'skill')):
+            elapsed = time.time() - self._pending_skill_time
+            skill_info = next((s for s in self.skills if s.get('id') == self._pending_skill_sid), None)
+            min_cast = skill_info.get('castTimeMs', 2000) / 1000.0 * 0.7 if skill_info else 1.0
+            if elapsed >= min_cast:
+                self._record_cast_completion()
+
+    def _handle_respawn_complete(self, payload):
+        """respawn:complete state reset (extracted from _handle_message)."""
+        if self._respawn_zone:
+            self.current_zone_id = self._respawn_zone
+        else:
+            try:
+                cd = self.rest.get(f'/api/characters/{self.char_id}')
+                cz = cd.get('currentZoneId') if isinstance(cd, dict) else None
+                self.current_zone_id = int(cz) if (isinstance(cz, int) or (isinstance(cz, str) and cz.isdigit())) else 1
+            except Exception:
+                self.current_zone_id = 1
+        self._respawn_zone = None
+        self.is_dead = False
+        respawn_hp = payload.get('hp', None)
+        if respawn_hp is not None and respawn_hp > 0:
+            self.hp = respawn_hp
+        self._respawn_attempts = 0
+
+    def _handle_threat_update(self, payload):
+        """combat:threat_update table merge (extracted)."""
+        mid = payload.get('monsterId')
+        entries = payload.get('entries', [])
+        if mid and entries:
+            table = getattr(self, '_threat_table', None)
+            if table is None:
+                table = self._threat_table = {}
+            entries_for = table.setdefault(mid, {})
+            for e in entries:
+                cid = e.get('characterId')
+                if cid:
+                    entries_for[cid] = e.get('threat', 0)
+
+    def _handle_travel_complete(self, payload):
+        """travel_complete arrival bookkeeping (extracted)."""
+        zid = payload.get('zoneId', payload.get('toZoneId', None))
+        if isinstance(zid, int) or (isinstance(zid, str) and zid.isdigit()):
+            self.current_zone_id = int(zid)
+            self._save_hunting_zone(self.current_zone_id)
+        self.combat_state = 'IDLE'
+        self.travel_complete.set()
+        self._zone_travel_blacklist.clear()
+        self._travel_sent_at = 0
+
+    def _handle_message(self, data: dict):
         msg_type = data.get('type', '')
         payload = data.get('payload', {})
         self.last_event_time = time.time()
@@ -348,43 +402,13 @@ class CharacterAgent:
         elif msg_type == 'player:loot':
             self._handle_loot(payload)
         elif msg_type == 'combat:start':
-            # Don't interrupt rest during emergency grace period (force-exit recovery).
-            # The force-exit code in _check_rest_needed() sets _emergency_rest_until
-            # after sending stop_attack and clearing combat state. If the server sends
-            # combat:start during this window (from reseed toggle or zone activity),
-            # we must NOT cancel rest — otherwise the character enters an unrecoverable
-            # loop: force-exit → rest → combat:start cancels → cannot rest → HP drains → die.
-            if getattr(self, '_emergency_rest_until', 0) > time.time():
-                pass  # Within emergency grace period — keep resting
-            else:
+            if getattr(self, '_emergency_rest_until', 0) <= time.time():
                 self.is_in_combat = True
                 self.is_resting = False
                 self.combat_state = 'FIGHTING'
         elif msg_type == MSG_COMBAT_ATTACK:
             self._handle_attack(payload)
-            # Detect skill cast completion: if we sent a skill and this attack
-            # is from us with magical/dot type, the cast likely completed.
-            # Use this for empirical cast time measurement on wizard spells
-            # where casting_complete never fires.
-            # ⚠️ CRITICAL: Only fire the proxy if enough time has elapsed since
-            # the skill was sent (at least 70% of the skill's cast time). Without
-            # this guard, auto-attack events (which also have damageType='magical'
-            # for wizards and fire every ~200ms) trigger _record_cast_completion
-            # prematurely, clearing _pending_skill_sid and causing the next skill
-            # to fire while the previous one is still casting. This was the root
-            # cause of wizard zero-damage bug (all "casts" were auto-attack ticks
-            # attributed to skills, real skill casts never completed).
-            if (self._pending_skill_sid and self._pending_skill_time > 0
-                    and payload.get('attackerId') == self.char_id
-                    and payload.get('damageType') in ('magical', 'dot', 'skill')):
-                elapsed = time.time() - self._pending_skill_time
-                skill_info = next((s for s in self.skills if s.get('id') == self._pending_skill_sid), None)
-                if skill_info:
-                    min_cast = skill_info.get('castTimeMs', 2000) / 1000.0 * 0.7
-                else:
-                    min_cast = 1.0
-                if elapsed >= min_cast:
-                    self._record_cast_completion()
+            self._maybe_record_cast_on_attack(payload)
         elif msg_type == 'combat:heal_applied':
             self._handle_heal(payload)
             # Healing skill completed — measure cast time
@@ -416,63 +440,11 @@ class CharacterAgent:
         elif self._handle_monster_spawned(msg_type, payload):
             pass
         elif msg_type == 'respawn:complete':
-            # Character respawned — alive again. Update current_zone_id to respawn zone
-            # so the combat tick's travel-back check triggers (character is now in town).
-            # CRITICAL: When connecting already dead, _handle_player_died never fires,
-            # so _respawn_zone is None. In that case, if current_zone_id still shows
-            # the hunting zone, force it to zone 1 (town — default respawn zone).
-            # CRITICAL: Must reset is_dead and hp — without this the character stays
-            # at 0 HP permanently and every combat tick returns immediately (dead check
-            # at line 1468/1548). The respawn payload may not include hp, so set
-            # is_dead based on whether we got a valid HP value.
-            if self._respawn_zone:
-                self.current_zone_id = self._respawn_zone
-            else:
-                # Connected-dead respawn: _respawn_zone is None (no death event
-                # captured). The old code forced zone 1 (Talking Island) assuming
-                # the default town respawn — but this server respawns high-level
-                # chars to Gludios (149). With the wrong local zone (1), the zone
-                # finder planned travel from zone-1 reachability and the server
-                # (physically in 149) rejected every hop with "no connection" →
-                # stuck-in-town loop, 0 kills (observed 2026-08-04 post-fix run).
-                # Query REST for the authoritative respawn zone instead of guessing.
-                try:
-                    cd = self.rest.get(f'/api/characters/{self.char_id}')
-                    if isinstance(cd, dict):
-                        cz = cd.get('currentZoneId')
-                        if isinstance(cz, int) or (isinstance(cz, str) and cz.isdigit()):
-                            self.current_zone_id = int(cz)
-                        else:
-                            # REST lag/wrong — fall back to old behavior
-                            self.current_zone_id = 1
-                    else:
-                        self.current_zone_id = 1
-                except Exception:
-                    # REST fetch failed — safe fallback so the finder can still run
-                    self.current_zone_id = 1
-            self._respawn_zone = None
-            self.is_dead = False
-            # Update HP from payload if available (server may send post-respawn HP)
-            respawn_hp = payload.get('hp', None)
-            if respawn_hp is not None and respawn_hp > 0:
-                self.hp = respawn_hp
-            # Clear respawn backoff — character is alive now
-            self._respawn_attempts = 0
+            self._handle_respawn_complete(payload)
         elif msg_type == 'combat:attackers_update':
             self.attackers = payload.get('attackers', [])
         elif msg_type == 'combat:threat_update':
-            mid = payload.get('monsterId')
-            entries = payload.get('entries', [])
-            if mid and entries:
-                if not hasattr(self, '_threat_table'):
-                    self._threat_table = {}
-                if mid not in self._threat_table:
-                    self._threat_table[mid] = {}
-                for e in entries:
-                    cid = e.get('characterId')
-                    threat = e.get('threat', 0)
-                    if cid:
-                        self._threat_table[mid][cid] = threat
+            self._handle_threat_update(payload)
         elif msg_type == 'combat:target_changed':
             if payload.get('targetId'):
                 self.current_target = {'id': payload['targetId']}
@@ -482,19 +454,7 @@ class CharacterAgent:
         elif msg_type == 'travel_start':
             pass  # Arrival is signalled by travel_complete; nothing to do yet.
         elif msg_type == 'travel_complete':
-            zid = payload.get('zoneId', payload.get('toZoneId', None))
-            # Guard against string zone names (same bug as game_state) — only
-            # accept numeric zone ids so comparisons against _hunting_zone_id
-            # stay valid (2026-08-04 travel-loop root cause).
-            if isinstance(zid, int) or (isinstance(zid, str) and zid.isdigit()):
-                self.current_zone_id = int(zid)
-                self._save_hunting_zone(self.current_zone_id)
-            self.combat_state = 'IDLE'
-            self.travel_complete.set()
-            # Clear travel blacklist — we're in a new zone with fresh connections
-            self._zone_travel_blacklist.clear()
-            # Reset stuck-travel detection — we arrived successfully
-            self._travel_sent_at = 0
+            self._handle_travel_complete(payload)
         elif msg_type == 'error':
             self._handle_error_message(payload)
         elif msg_type.startswith('party:'):
@@ -986,6 +946,19 @@ class CharacterAgent:
         self._respawn_zone = payload.get('respawnZone')
 
     
+    def _member_snapshot(self, m):
+        """Party-member dict shape shared by joined/update events."""
+        return {
+            'name': m.get('name'),
+            'hp': m.get('hp', 0),
+            'maxHp': m.get('maxHp', 1),
+            'mp': m.get('mp', 0),
+            'maxMp': m.get('maxMp', 1),
+            'level': m.get('level', 1),
+            'zone': m.get('zoneId'),
+            'online': m.get('online', False),
+        }
+
     def _handle_party_event(self, msg_type=None, payload=None):
         """Handle party-related WS events."""
         if msg_type == 'party:invite_received':
@@ -999,39 +972,19 @@ class CharacterAgent:
         elif msg_type == 'party:joined':
             self.is_in_party = True
             self.party_id = payload.get('partyId')
-            members = payload.get('members', [])
-            for m in members:
+            for m in payload.get('members', []):
                 cid = m.get('characterId')
                 if cid:
-                    self.party_members[cid] = {
-                        'name': m.get('name'),
-                        'hp': m.get('hp', 0),
-                        'maxHp': m.get('maxHp', 1),
-                        'mp': m.get('mp', 0),
-                        'maxMp': m.get('maxMp', 1),
-                        'level': m.get('level', 1),
-                        'zone': m.get('zoneId'),
-                        'online': m.get('online', False),
-                    }
+                    self.party_members[cid] = self._member_snapshot(m)
             self.analytics.log(f"[{self.name}] Joined party {self.party_id}")
             self.party_joined.set()
         elif msg_type == 'party:update':
             self.party_id = payload.get('partyId')
             self.is_in_party = True
-            members = payload.get('members', [])
-            for m in members:
+            for m in payload.get('members', []):
                 cid = m.get('characterId')
                 if cid:
-                    self.party_members[cid] = {
-                        'name': m.get('name'),
-                        'hp': m.get('hp', 0),
-                        'maxHp': m.get('maxHp', 1),
-                        'mp': m.get('mp', 0),
-                        'maxMp': m.get('maxMp', 1),
-                        'level': m.get('level', 1),
-                        'zone': m.get('zoneId'),
-                        'online': m.get('online', False),
-                    }
+                    self.party_members[cid] = self._member_snapshot(m)
             self.party_joined.set()
         elif msg_type == 'party:member_joined':
             cid = payload.get('characterId')
@@ -1719,6 +1672,20 @@ class CharacterAgent:
             return True
         return False
 
+    async def _try_rest_once(self):
+        """One rest attempt; True if accepted (extracted from force-exit)."""
+        self._last_rest_attempt = time.time()
+        await self.ws_send(MSG_COMBAT_REST, {})
+        self.is_resting = True
+        self._hp_at_rest_start = self.hp
+        self._rest_start_time = time.time()
+        self.combat_state = 'RESTING'
+        await asyncio.sleep(0.5)
+        if self.is_resting:
+            self._emergency_rest_until = time.time() + 20.0
+            return True
+        return False
+
     async def _force_exit_and_rest(self, hp_pct, mp_pct):
         """Combat force-exit rest path (extracted)."""
         # Can't rest while in combat
@@ -1824,37 +1791,13 @@ class CharacterAgent:
                 # set on rest success, which never happens if retries all fail).
                 self._emergency_rest_until = time.time() + 25.0
 
-                # Try rest once — the combat timer has had ~8.5s to expire.
-                self._last_rest_attempt = time.time()
-                await self.ws_send(MSG_COMBAT_REST, {})
-                self.is_resting = True
-                self._hp_at_rest_start = self.hp
-                self._rest_start_time = time.time()
-                self.combat_state = 'RESTING'
-                await asyncio.sleep(0.5)
-                if self.is_resting:
-                    # Rest accepted! Set emergency grace to cover the
-                    # rest cycle (reject combat:start that would cancel it).
-                    self._emergency_rest_until = time.time() + 20.0
+                if await self._try_rest_once():
                     return True
-
-                # First attempt failed — server timer may be longer than 8.5s.
-                # Retry every 2s for 10s. The emergency grace period covers
-                # all retries so no errors are tracked for expected rejections.
                 retry_end = time.time() + 10.0
                 while time.time() < retry_end:
                     await asyncio.sleep(2.0)
-                    self._last_rest_attempt = time.time()
-                    await self.ws_send(MSG_COMBAT_REST, {})
-                    self.is_resting = True
-                    self._hp_at_rest_start = self.hp
-                    self._rest_start_time = time.time()
-                    self.combat_state = 'RESTING'
-                    await asyncio.sleep(0.5)
-                    if self.is_resting:
-                        self._emergency_rest_until = time.time() + 20.0
+                    if await self._try_rest_once():
                         return True
-
                 # 10s retry timeout — server never accepted rest. Set backoff so
                 # subsequent ticks don't spam retries immediately. Emergency grace
                 # is still active for ~7s (25 - 8.5 - 10), so the backoff guard
@@ -1982,6 +1925,63 @@ class CharacterAgent:
             self.current_target = None
             self._target_attack_initiated = False
 
+    def _post_reseed_accounting(self, old_count, new_count):
+        """Failed-seed tracking / productive-zone record / fail-back surf."""
+        # Update last_seed_time at COMPLETION, not at start — prevents the
+        # preemptive reseed guard (line 1728) from immediately firing another
+        # reseed when the first one just finished. Without this, a reseed that
+        # completed at time T sets _last_seed_time = T-20s, and the guard
+        # sees 20 > 15 = True, triggering a back-to-back 20s reseed.
+        self._last_seed_time = time.time()
+
+        # Reset attack flag when new monsters appear — they have fresh IDs
+        # and need select_target before combat:attack will work
+        if new_count > 0:
+            self._target_attack_initiated = False
+
+        # Track consecutive failed re-seeds (delta-based).
+        # Old code used `new_count == 0 and old_count == 0` which broke when
+        # a single persistent monster stayed alive across reseeds — the counter
+        # kept resetting (never reached 3) and zone surf never fired.
+        # Now uses delta: if reseed didn't ADD any monsters (delta <= 0), it's
+        # a failed reseed regardless of residual monster count.
+        delta = new_count - old_count
+        if delta <= 0:
+            self._failed_seed_count += 1
+            # Upgrade zone after 2 consecutive failures AND cooldown expired.
+            # Reduced from 3 in Tick 47 because 3×10+20+30=60s was too slow for 60s
+            # test windows — characters in dead zones (52715, 53) wasted 45-60s
+            # IDLE before surfing. With threshold 2: 10+20=30s → surf within 60s test.
+            # One failure is normal in busy zones — other players clear spawns temporarily.
+            # Two consecutive failures reliably indicates a dead zone.
+            if self._failed_seed_count >= 2:
+                cooldown_remaining = self._zone_backoff_until - time.time()
+                if cooldown_remaining > 0:
+                    self.analytics.log(f"[{self.name}] Zone backoff ({cooldown_remaining:.0f}s)")
+                else:
+                    self.analytics.log(f"[{self.name}] {self._failed_seed_count} dead re-seeds — surfing to next zone")
+                    self._prior_hunting_zone = self._hunting_zone_id
+                    self._surf_to_next_zone()
+                    self._zone_backoff_until = time.time() + 60  # Re-try in 60s
+        else:
+            self._failed_seed_count = 0
+            self._surf_visited.clear()  # Reset surf tracking — we're productive
+            # Record this zone as productive (per-character + global)
+            self._zone_last_productive[self._hunting_zone_id] = time.time()
+            CharacterAgent._global_zone_productivity[self._hunting_zone_id] = time.time()
+        # Track reseed effectiveness for preemptive reseed guard
+        self._last_reseed_delta = delta
+
+        # Fail-back: new zone also empty after surf — immediately surf to next
+        if new_count == 0 and self._prior_hunting_zone is not None:
+            self.analytics.log(f"[{self.name}] Surf zone {self._hunting_zone_id} also empty — surfing again")
+            # Add to visited so next surf doesn't pick the same zone
+            self._surf_visited.add(self._hunting_zone_id)
+            self._prior_hunting_zone = None
+            self._failed_seed_count = 0
+            self._zone_backoff_until = 0
+            self._surf_to_next_zone()
+
     async def _reseed_monsters(self):
         """Brief auto-farm toggle to trigger server monster spawning.
         Server only sends combat:monster_spawned events when auto-farm
@@ -2068,60 +2068,7 @@ class CharacterAgent:
         new_count = len(self.monsters)
         self.analytics.log(f"[{self.name}] Re-seed complete — {new_count} monsters (was {old_count})")
 
-        # Update last_seed_time at COMPLETION, not at start — prevents the
-        # preemptive reseed guard (line 1728) from immediately firing another
-        # reseed when the first one just finished. Without this, a reseed that
-        # completed at time T sets _last_seed_time = T-20s, and the guard
-        # sees 20 > 15 = True, triggering a back-to-back 20s reseed.
-        self._last_seed_time = time.time()
-
-        # Reset attack flag when new monsters appear — they have fresh IDs
-        # and need select_target before combat:attack will work
-        if new_count > 0:
-            self._target_attack_initiated = False
-
-        # Track consecutive failed re-seeds (delta-based).
-        # Old code used `new_count == 0 and old_count == 0` which broke when
-        # a single persistent monster stayed alive across reseeds — the counter
-        # kept resetting (never reached 3) and zone surf never fired.
-        # Now uses delta: if reseed didn't ADD any monsters (delta <= 0), it's
-        # a failed reseed regardless of residual monster count.
-        delta = new_count - old_count
-        if delta <= 0:
-            self._failed_seed_count += 1
-            # Upgrade zone after 2 consecutive failures AND cooldown expired.
-            # Reduced from 3 in Tick 47 because 3×10+20+30=60s was too slow for 60s
-            # test windows — characters in dead zones (52715, 53) wasted 45-60s
-            # IDLE before surfing. With threshold 2: 10+20=30s → surf within 60s test.
-            # One failure is normal in busy zones — other players clear spawns temporarily.
-            # Two consecutive failures reliably indicates a dead zone.
-            if self._failed_seed_count >= 2:
-                cooldown_remaining = self._zone_backoff_until - time.time()
-                if cooldown_remaining > 0:
-                    self.analytics.log(f"[{self.name}] Zone backoff ({cooldown_remaining:.0f}s)")
-                else:
-                    self.analytics.log(f"[{self.name}] {self._failed_seed_count} dead re-seeds — surfing to next zone")
-                    self._prior_hunting_zone = self._hunting_zone_id
-                    self._surf_to_next_zone()
-                    self._zone_backoff_until = time.time() + 60  # Re-try in 60s
-        else:
-            self._failed_seed_count = 0
-            self._surf_visited.clear()  # Reset surf tracking — we're productive
-            # Record this zone as productive (per-character + global)
-            self._zone_last_productive[self._hunting_zone_id] = time.time()
-            CharacterAgent._global_zone_productivity[self._hunting_zone_id] = time.time()
-        # Track reseed effectiveness for preemptive reseed guard
-        self._last_reseed_delta = delta
-
-        # Fail-back: new zone also empty after surf — immediately surf to next
-        if new_count == 0 and self._prior_hunting_zone is not None:
-            self.analytics.log(f"[{self.name}] Surf zone {self._hunting_zone_id} also empty — surfing again")
-            # Add to visited so next surf doesn't pick the same zone
-            self._surf_visited.add(self._hunting_zone_id)
-            self._prior_hunting_zone = None
-            self._failed_seed_count = 0
-            self._zone_backoff_until = 0
-            self._surf_to_next_zone()
+        self._post_reseed_accounting(old_count, new_count)
 
     async def _attack_target(self, target_id: int):
         """Send attack command — game auto-attacks continuously once started.
