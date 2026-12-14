@@ -23,6 +23,12 @@ MSG_START_TRAVEL = 'start_travel'
 MSG_RESPAWN = 'respawn'
 JSON_CONTENT_TYPE = 'application/json'
 
+CASTER_CLASSES = {'wizard', 'cleric', 'mage', 'sorcerer', 'bishop',
+                  'necromancer', 'prophet', 'spellsinger', 'elder',
+                  'warcryer', 'spell_howler', 'twilight_elder',
+                  'earth_lord', 'swordsinger', 'plains_walker',
+                  'silver_ranger', 'temple_knight'}
+
 
 class CharacterAgent:
     '''Controls a single character via WebSocket + REST API.'''
@@ -3402,11 +3408,6 @@ class CharacterAgent:
             # bishop/necromancer/prophet (m_atk) or warlord/paladin/gladiator/
             # dark_avenger/hawkeye/treasure_hunter (p_atk). Using only
             # 'wizard' here left ascended casters equipping swords (2026-08-05).
-            CASTER_CLASSES = {'wizard', 'cleric', 'mage', 'sorcerer', 'bishop',
-                              'necromancer', 'prophet', 'spellsinger', 'elder',
-                              'warcryer', 'spell_howler', 'twilight_elder',
-                              'earth_lord', 'swordsinger', 'plains_walker',
-                              'silver_ranger', 'temple_knight'}
             # Authoritative class: prefer the REST-reported class (the local
             # char_class can be stale on first connect before game_state).
             try:
@@ -3563,6 +3564,25 @@ class CharacterAgent:
             return data['items']
         return []
 
+    @staticmethod
+    def _parse_stats(item):
+        """Stats dict from an inventory/shop item (statsJson string or dict)."""
+        raw = item.get('statsJson') or item.get('stats') or {}
+        if isinstance(raw, str):
+            try:
+                return json.loads(raw)
+            except Exception:
+                return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def _equip_bag_item_by_name(self, name):
+        """Equip first unequipped bag item with this name."""
+        for bag_it in self.inventory or []:
+            if bag_it.get('itemName') == name and not bag_it.get('equipped'):
+                self.equip_item(bag_it.get('id'))
+                return True
+        return False
+
     def _auto_buy_gear_upgrades(self, shop_npc_id=None, budget_pct=0.5):
         """Buy affordable armor/accessory upgrades from the shop.
 
@@ -3637,10 +3657,7 @@ class CharacterAgent:
                     if slot in ('ring1', 'ring2') and cur:
                         self.unequip_slot(slot)
                     self.fetch_inventory()
-                    for bag_it in self.inventory or []:
-                        if bag_it.get('itemName') == it.get('name') and not bag_it.get('equipped'):
-                            self.equip_item(bag_it.get('id'))
-                            break
+                    self._equip_bag_item_by_name(it.get('name'))
             return bought
         except Exception as e:
             self.analytics.log(f"[{self.name}] auto-buy gear failed: {e}")
@@ -3661,11 +3678,7 @@ class CharacterAgent:
             inv = self.fetch_shop_inventory(npc)
             if not inv:
                 return 0
-            CASTER = {'wizard', 'cleric', 'mage', 'sorcerer', 'bishop',
-                      'necromancer', 'prophet', 'spellsinger', 'elder',
-                      'warcryer', 'spell_howler', 'twilight_elder',
-                      'earth_lord', 'swordsinger', 'plains_walker',
-                      'silver_ranger', 'temple_knight'}
+            CASTER = CASTER_CLASSES
             # Authoritative class: prefer REST (local char_class can be stale
             # before game_state — same fix as _auto_equip_best_weapon).
             try:
@@ -3723,11 +3736,7 @@ class CharacterAgent:
             self.analytics.log(f"[{self.name}] 🛒 Bought weapon {best_item.get('name')} "
                                f"({stat_key}={best_val}) — was {cur_best}")
             self.fetch_inventory()
-            for bag_it in self.inventory or []:
-                if (bag_it.get('itemName') == best_item.get('name')
-                        and not bag_it.get('equipped')):
-                    self.equip_item(bag_it.get('id'))
-                    break
+            self._equip_bag_item_by_name(best_item.get('name'))
             return 1
         except Exception as e:
             self.analytics.log(f"[{self.name}] auto-buy weapon failed: {e}")
@@ -3753,11 +3762,7 @@ class CharacterAgent:
         try:
             if (self.gold or 0) < budget_floor:
                 return 0
-            CASTER = {'wizard', 'cleric', 'mage', 'sorcerer', 'bishop',
-                      'necromancer', 'prophet', 'spellsinger', 'elder',
-                      'warcryer', 'spell_howler', 'twilight_elder',
-                      'earth_lord', 'swordsinger', 'plains_walker',
-                      'silver_ranger', 'temple_knight'}
+            CASTER = CASTER_CLASSES
             is_caster = getattr(self, 'char_class', '') in CASTER
             # Target weapon by class: casters want Crystal-Woven Staff
             # (m_atk 80 > Arcane 55); physical want Mithril Greatsword
@@ -3821,10 +3826,7 @@ class CharacterAgent:
             self.gold = res.get('newGold', self.gold)
             self.analytics.log(f"[{self.name}] 🔨 Crafted {target_name} ({res.get('newGold')} gold left)")
             self.fetch_inventory()
-            for bag_it in self.inventory or []:
-                if bag_it.get('itemName') == target_name and not bag_it.get('equipped'):
-                    self.equip_item(bag_it.get('id'))
-                    break
+            self._equip_bag_item_by_name(target_name)
             return 1
         except Exception as e:
             self.analytics.log(f"[{self.name}] auto-craft weapon failed: {e}")
@@ -3862,11 +3864,7 @@ class CharacterAgent:
                     return 0  # already wearing one
             if (self.gold or 0) < budget_floor:
                 return 0
-            CASTER = {'wizard', 'cleric', 'mage', 'sorcerer', 'bishop',
-                      'necromancer', 'prophet', 'spellsinger', 'elder',
-                      'warcryer', 'spell_howler', 'twilight_elder',
-                      'earth_lord', 'swordsinger', 'plains_walker',
-                      'silver_ranger', 'temple_knight'}
+            CASTER = CASTER_CLASSES
             is_caster = getattr(self, 'char_class', '') in CASTER
             stat_name = 'Sorcery' if is_caster else 'Might'
             # Choose highest affordable tier: T2 (250k, +6%) if rich, else T1.
