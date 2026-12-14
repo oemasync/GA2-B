@@ -2966,120 +2966,84 @@ class CharacterAgent:
         else:
             await self._use_best_skill(target['id'])
 
-    async def _heal_party_members(self) -> bool:
-        """Check party member HP and use healing skills on lowest HP ally.
-        Also handles solo self-heal when no party is present.
-        Fully dynamic — reads cooldowns and cast times from skill data.
-        Returns True if a heal was cast.
-
-        Role-based filter: DPS and tank roles only self-heal (the healer
-        handles party healing). Healers check all party members."""
-        now = time.time()
-        hp_pct = self.hp / max(self.max_hp, 1)
-
-        # Global skill block: don't heal if a previous cast is still in progress
-        blocked_until = getattr(self, '_skill_blocked_until', 0)
-        if now < blocked_until:
-            return False
-
-        # Find lowest HP party member (including self)
-        candidates = []
-
-        # Solo self-heal: only check self when HP critically low.
-        # Threshold raised from 0.60 to 0.70 so the healer self-heals
-        # BEFORE a DPS cast block expires, preventing the HP crash
-        # where monster damage exceeds the heal block window.
-        if not self.party_members:
-            # Solo mode — only self-heal if HP below 70%
-            if hp_pct > 0.70:
-                return False
-            # Anti-heal-loop: dynamic based on fastest heal's cast time + 2s buffer
+    def _heal_candidates(self, hp_pct, now):
+        """Sorted (hp_pct, cid) candidates; (None,None) if gated out."""
+        if not self.is_in_party:
             min_heal_gap = self._get_fastest_heal_interval()
             last_self = getattr(self, '_last_self_heal_time', 0)
             if now - last_self < min_heal_gap:
-                return False
+                return None, None
             self._last_self_heal_time = now
-            candidates.append((hp_pct, self.char_id, 'self'))
-        else:
-            # Party mode — role-based: DPS/tank only self-heal, healer checks all
-            if self.role in ('dps', 'tank'):
-                # Non-healer: only self-heal in party
-                if hp_pct > self.rest_hp_threshold:
-                    return False  # Above rest threshold, don't waste a DPS/tank tick on healing
-                candidates.append((hp_pct, self.char_id, 'self'))
-            else:
-                # Healer role: check all party members
-                for cid, pm in self.party_members.items():
-                    pm_hp = pm.get('hp', 1)
-                    pm_max = pm.get('maxHp', 1)
-                    if pm_max > 0 and pm_hp > 0:
-                        pct = pm_hp / pm_max
-                        candidates.append((pct, cid, 'party'))
-                # Add self to candidates
-                candidates.append((hp_pct, self.char_id, 'self'))
+            return [(hp_pct, self.char_id)], 'self'
+        if self.role in ('dps', 'tank'):
+            if hp_pct > self.rest_hp_threshold:
+                return None, None
+            return [(hp_pct, self.char_id)], 'self'
+        candidates = []
+        for cid, pm in self.party_members.items():
+            pm_hp = pm.get('hp', 1)
+            pm_max = pm.get('maxHp', 1)
+            if pm_max > 0 and pm_hp > 0:
+                candidates.append((pm_hp / pm_max, cid))
+        candidates.append((hp_pct, self.char_id))
+        return candidates, 'party'
 
-        if not candidates:
-            return False
-
-        # Sort by HP% ascending (lowest first)
-        candidates.sort(key=lambda x: x[0])
-        lowest_pct, lowest_cid, _ = candidates[0]
-
-        # Only heal if below threshold
-        if lowest_pct > 0.75:
-            return False
-
-        # Find a healing skill in our rotation
+    def _find_heal_skill(self, now):
+        """First enabled, off-cooldown, affordable heal skill from rotation."""
         if not self.auto_config:
-            return False
-
-        # Find healing skills (by checking skill type == heal)
+            return None, None, None
         for c in sorted(self.auto_config, key=lambda x: x.get('autoPriority', 99)):
             if not c.get('autoEnabled'):
                 continue
             sid = c.get('skillId')
             if not sid:
                 continue
-            # Check cooldown
             if sid in self.skill_cooldowns and now < self.skill_cooldowns[sid]:
                 continue
-            # Check MP cost and skill type
             skill_info = next((s for s in self.skills if s.get('id') == sid), None)
-            if not skill_info:
+            if not skill_info or skill_info.get('type') != 'heal':
                 continue
-            # Skip if not a heal-type skill
-            if skill_info.get('type') != 'heal':
+            if self.mp < skill_info.get('mpCost', 0):
                 continue
-            mp_cost = skill_info.get('mpCost', 0)
-            if self.mp < mp_cost:
-                continue
-            # Check self HP/MP gates
             if self._is_skill_gated(c, self.hp / max(self.max_hp, 1), self.mp / max(self.max_mp, 1)):
                 continue
+            return sid, skill_info, c
+        return None, None, None
 
-            await self.ws_send(MSG_COMBAT_USE_SKILL, {
-                'skillId': sid,
-                'targetId': lowest_cid,
-                'targetType': 'self' if lowest_cid == self.char_id else 'party'
-            })
-            # Block global skill usage based on this heal's cast time
-            # Heals never get casting_complete, so use generous 2.0x buffer
-            cast_ms = skill_info.get('castTimeMs', 0) or 0
-            block_duration = max(cast_ms / 1000.0 * 2.0, 1.5)
-            self._skill_blocked_until = now + block_duration
-            # Use skill's actual cooldown. Server starts cooldown at cast
-            # completion, so effective CD = cast_time + server_cd.
-            raw_cd = skill_info.get('cooldownSeconds', 0) or 0
-            if raw_cd > 0:
-                cd_sec = max(cast_ms / 1000.0 + raw_cd, 1.0)
-            else:
-                cd_sec = max(cast_ms / 1000.0 * 1.5, 1.5)
-            self.skill_cooldowns[sid] = now + cd_sec
-            self.analytics.log(f"[{self.name}] Healed {lowest_cid} (HP:{lowest_pct*100:.0f}%) "
-                               f"with skill {sid} (cast:{cast_ms}ms, cd:{cd_sec}s)")
-            return True
+    def _register_heal_cast(self, sid, skill_info, now):
+        cast_ms = skill_info.get('castTimeMs', 0) or 0
+        block_duration = max(cast_ms / 1000.0 * 2.0, 1.5)
+        self._skill_blocked_until = now + block_duration
+        raw_cd = skill_info.get('cooldownSeconds', 0) or 0
+        if raw_cd > 0:
+            cd_sec = max(cast_ms / 1000.0 + raw_cd, 1.0)
+        else:
+            cd_sec = max(cast_ms / 1000.0 * 1.5, 1.5)
+        self.skill_cooldowns[sid] = now + cd_sec
+        return cast_ms, cd_sec
 
-        return False
+    async def _heal_party_members(self) -> bool:
+        now = time.time()
+        hp_pct = self.hp / max(self.max_hp, 1)
+        candidates, _ = self._heal_candidates(hp_pct, now)
+        if candidates is None or not candidates:
+            return False
+        candidates.sort(key=lambda x: x[0])
+        lowest_pct, lowest_cid = candidates[0]
+        if lowest_pct > 0.75:
+            return False
+        sid, skill_info, _c = self._find_heal_skill(now)
+        if skill_info is None:
+            return False
+        await self.ws_send(MSG_COMBAT_USE_SKILL, {
+            'skillId': sid,
+            'targetId': lowest_cid,
+            'targetType': 'self' if lowest_cid == self.char_id else 'party',
+        })
+        cast_ms, cd_sec = self._register_heal_cast(sid, skill_info, now)
+        self.analytics.log(f"[{self.name}] Healed {lowest_cid} (HP:{lowest_pct*100:.0f}%) "
+                           f"with skill {sid} (cast:{cast_ms}ms, cd:{cd_sec}s)")
+        return True
 
     def _get_fastest_heal_interval(self) -> float:
         """Find the shortest heal cast time + buffer for anti-heal-loop timing."""
