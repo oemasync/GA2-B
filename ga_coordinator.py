@@ -474,9 +474,10 @@ class AgentCoordinator:
                 continue
             await self._invite_member(leader, leader_id, member)
 
-    async def _invite_member(self, leader, leader_id, member):
-        """Invite one member and wait for the join (extracted from
-        _ensure_party, incl. the single retry)."""
+    async def _invite_send_and_wait(self, leader, leader_id, member):
+        """Send invite, wait 3s for receipt, accept if from this leader.
+
+        Returns True when the accept was sent (join wait follows)."""
         if not hasattr(member, '_invite_received_event'):
             member._invite_received_event = asyncio.Event()
         member._invite_received_event.clear()
@@ -487,32 +488,31 @@ class AgentCoordinator:
             await asyncio.wait_for(member._invite_received_event.wait(), timeout=3)
         except asyncio.TimeoutError:
             self.analytics.log(f'  ⚠️ {member.name} invite timed out')
-            return
+            return False
         if getattr(member, '_pending_invite_from', None) != leader_id:
-            return
+            return False
         await member.party_accept(leader_id)
-        self.analytics.log(f'  Waiting for {member.name} to join party...')
+        return True
+
+    async def _invite_wait_join(self, leader, member, suffix=''):
+        """Poll up to 5s for party membership. True when joined."""
         for _ in range(10):
             await asyncio.sleep(0.5)
             if member.is_in_party or leader.is_in_party:
-                self.analytics.log(f'  ✓ {member.name} joined party')
-                return
-        self.analytics.log(f'  ⚠️ {member.name} party join timed out, retrying...')
-        member._invite_received_event.clear()
-        member._pending_invite_from = None
-        member.party_joined.clear()
-        await leader.party_invite(member.name)
-        try:
-            await asyncio.wait_for(member._invite_received_event.wait(), timeout=3)
-        except asyncio.TimeoutError:
+                self.analytics.log(f'  ✓ {member.name} joined party{suffix}')
+                return True
+        return False
+
+    async def _invite_member(self, leader, leader_id, member):
+        """Invite one member and wait for the join (incl. single retry)."""
+        if not await self._invite_send_and_wait(leader, leader_id, member):
             return
-        if getattr(member, '_pending_invite_from', None) == leader_id:
-            await member.party_accept(leader_id)
-            for _ in range(10):
-                await asyncio.sleep(0.5)
-                if member.is_in_party or leader.is_in_party:
-                    self.analytics.log(f'  ✓ {member.name} joined party (retry)')
-                    break
+        self.analytics.log(f'  Waiting for {member.name} to join party...')
+        if await self._invite_wait_join(leader, member):
+            return
+        self.analytics.log(f'  ⚠️ {member.name} party join timed out, retrying...')
+        if await self._invite_send_and_wait(leader, leader_id, member):
+            await self._invite_wait_join(leader, member, suffix=' (retry)')
 
     def _progression_check(self):
         '''Check gear, zones, and suggest improvements.
