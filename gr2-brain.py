@@ -13,11 +13,10 @@ import json, sys, time, os
 import urllib.request
 import asyncio
 from collections import deque
-import subprocess
 
 # === CONFIG ===
 
-from gr2_config import *  # CREDENTIALS, API_BASE, WS_BASE, PID_FILE, LOG_FILE
+from gr2_config import CREDENTIALS, LOG_FILE
 from gr2_data import (PROGRESSION, WEAPON_TREE, ARMOR_TREE, BEST_STAFF_SHOP,
     BEST_ARCANE_SHOP, STAFF_ITEM_IDS, ACCESSORY_SLOTS, ACCESSORY_ITEM_IDS,
     ACCESSORY_TREE, MATERIAL_RECIPES, GEAR_RECIPES, MATERIAL_NAMES, ASCEND_PREF)

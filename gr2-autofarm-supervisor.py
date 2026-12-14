@@ -195,6 +195,19 @@ async def _agent_for(rest, cid, cfg):
     return a
 
 
+async def _poll_af_state(rest, cid, on, confirm_s):
+    """Poll REST AF state until it equals `on` or confirm_s elapses.
+
+    Extracted from toggle_af to cut its cognitive complexity. Returns
+    (confirmed, elapsed_seconds).
+    """
+    t0 = time.time()
+    while time.time() - t0 < confirm_s:
+        await asyncio.sleep(1)
+        if rest_af(rest, cid) == on:
+            return True, time.time() - t0
+    return False, time.time() - t0
+
 async def toggle_af(rest, cid, cfg, on=True, confirm_s=10):
     """REST-sync-aware AF toggle, POLLS until the server confirms the state.
     Returns (ok, msg)."""
@@ -212,11 +225,9 @@ async def toggle_af(rest, cid, cfg, on=True, confirm_s=10):
             else:
                 await a.stop_autofarm()
             # Poll until confirmed (server lag ~1-3s on the flip)
-            t0 = time.time()
-            while time.time() - t0 < confirm_s:
-                await asyncio.sleep(1)
-                if rest_af(a.rest, cid) == on:
-                    return True, f'toggled->{"ON" if on else "OFF"} (t={int(time.time()-t0)}s)'
+            confirmed, elapsed = await _poll_af_state(a.rest, cid, on, confirm_s)
+            if confirmed:
+                return True, f'toggled->{"ON" if on else "OFF"} (t={int(elapsed)}s)'
             # Not confirmed — likely stale party/combat state rejecting the flip.
             # Leave the party (clears invisible server-side party state) and retry.
             await a.ws_send('party:leave', {})

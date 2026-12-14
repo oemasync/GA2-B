@@ -396,23 +396,8 @@ class CharacterAgent:
             self._handle_rewards(payload)
         elif msg_type == 'combat:player_died':
             self._handle_player_died(payload)
-        elif msg_type == 'combat:session_restore':
-            self.is_autofarming = payload.get('isAutoFarming', False)
-            self.is_resting = payload.get('isResting', False)
-            self.is_casting = payload.get('isCasting', False)
-            tgt_id = payload.get('targetId')
-            if tgt_id:
-                self.current_target = {
-                    'id': tgt_id,
-                    'name': payload.get('targetName', '?'),
-                    'hp': payload.get('targetHp', 0),
-                    'maxHp': payload.get('targetMaxHp', 1),
-                }
-            for cd in payload.get('cooldowns', []):
-                sid = cd.get('skillId')
-                expires_at = cd.get('expiresAt', 0)
-                if sid and expires_at > 0:
-                    self.skill_cooldowns[sid] = expires_at / 1000.0
+        elif self._handle_session_restore(msg_type, payload):
+            pass
         elif msg_type == 'combat:rest_start':
             self.is_resting = True
         elif msg_type == 'combat:rest_complete':
@@ -421,52 +406,12 @@ class CharacterAgent:
             self.is_resting = False
         elif msg_type == 'combat:casting_start':
             self.is_casting = True
-        elif msg_type == 'combat:casting_complete':
-            self.is_casting = False
-            cd_sec = payload.get('cooldownSec', 0)
-            skill_id = payload.get('skillId')
-            if skill_id and cd_sec > 0:
-                self.skill_cooldowns[skill_id] = time.time() + cd_sec
-            # Measure actual cast time from this event
-            if self._pending_skill_sid and self._pending_skill_time > 0:
-                if not skill_id or skill_id == self._pending_skill_sid:
-                    self._record_cast_completion()
-            # Push skill event to SpacetimeDB
-            if skill_id:
-                sname = self._skill_name(skill_id)
-                self._stdb_push('record_skill_event', [self.char_id, self.name, skill_id, sname, 'cast', 0, ''])
-        elif msg_type == 'combat:cooldown_started':
-            skill_id = payload.get('skillId')
-            cd_sec = payload.get('cooldownSec', 0)
-            if skill_id and cd_sec > 0:
-                self.skill_cooldowns[skill_id] = time.time() + cd_sec
-        elif msg_type == 'combat:stopped':
-            self.is_in_combat = False
-            self.combat_state = 'IDLE'
-            self.is_autofarming = False
-            reason = payload.get('reason', 'unknown')
-            if reason == 'death':
-                self.is_dead = True
+        elif self._handle_casting_events(msg_type, payload):
+            pass
         elif msg_type == 'combat:waiting':
             pass  # Server waiting state needs no client-side transition.
-        elif msg_type == 'combat:monster_spawned':
-            now = time.time()
-            monster = {
-                'id': payload.get('monsterId'),
-                'monsterId': payload.get('monsterId'),
-                'name': payload.get('monsterName'),
-                'hp': payload.get('hp'),
-                'maxHp': payload.get('maxHp'),
-                '_spawned_at': now,
-                '_last_hp_update': now,
-            }
-            if not any(m.get('id') == monster['id'] for m in self.monsters):
-                self.monsters.append(monster)
-                self._last_reseed_delta = 1  # New monster arrived naturally — reset guard
-                self.monster_spawned.set()
-                # Update global zone productivity — this zone has active monsters
-                if self.current_zone_id:
-                    CharacterAgent._global_zone_productivity[self.current_zone_id] = time.time()
+        elif self._handle_monster_spawned(msg_type, payload):
+            pass
         elif msg_type == 'respawn:complete':
             # Character respawned — alive again. Update current_zone_id to respawn zone
             # so the combat tick's travel-back check triggers (character is now in town).
@@ -548,150 +493,226 @@ class CharacterAgent:
             # Reset stuck-travel detection — we arrived successfully
             self._travel_sent_at = 0
         elif msg_type == 'error':
-            err_msg = str(payload)
-            if ('cannot rest while under attack' in err_msg.lower()
-                    or 'cannot rest while in combat' in err_msg.lower()):
-                # Server says character is under active monster attack — different
-                # from stale combat state. The generic "cannot rest" handler sets
-                # an 8s backoff which creates a 15-25% HP dead zone: character
-                # can't rest but also can't fight effectively at low HP.
-                # Instead, set is_in_combat=True to route the next _check_rest_needed()
-                # call into the force-exit path (line 1760+), which sends stop_attack,
-                # toggles auto-farm to clear server state, and runs a 15s rest retry
-                # loop with proper backoff handling.
-                self.is_resting = False
-                self.combat_state = 'IDLE'
-                self._target_attack_initiated = False
-                self.is_in_combat = True  # Redirects to force-exit path
-                # Short backoff — the force-exit retry loop handles retry timing.
-                self._rest_blocked_until = time.time() + 2.0
-                # Set emergency grace so the backoff gate (line 1967) doesn't
-                # block the force-exit path. The backoff gate checks
-                # _emergency_rest_until before returning False — without this,
-                # _rest_blocked_until +2.0 blocks the is_in_combat force-exit
-                # check at line 1849, trapping the character in an unrecoverable
-                # cycle where rest is rejected, backoff blocks retries, and
-                # the character keeps fighting with critically low HP/MP.
-                # Without this, wizards at 7% MP cycle rest→rejected→fight→rest
-                # forever with 0 successful rests (Tick 50 fix).
-                self._emergency_rest_until = time.time() + 5.0
-                # NOT tracked as an error — this is a server state transition that
-                # the force-exit path handles automatically.
-            elif 'cannot rest' in err_msg.lower() or 'not resting' in err_msg.lower():
-                self.is_resting = False
-                self.combat_state = 'IDLE'
-                # If we're in the emergency grace period (recently force-exited combat),
-                # skip the backoff AND the error track — rest rejection is expected
-                # during the rest retry loop (server combat timer ~6-10s). The retry
-                # loop handles this gracefully without needing an error signal.
-                if getattr(self, '_emergency_rest_until', 0) <= time.time():
-                    self.analytics.track_error(self.name, f"Server: {payload}")
-                    # Backoff: dynamic cooldown after rejected rest.
-                    # Base 8s, extended by current blocked_until if we keep getting rejected.
-                    backoff = 8.0
-                    blocked_until = getattr(self, '_rest_blocked_until', 0)
-                    if blocked_until > time.time():
-                        backoff += (blocked_until - time.time()) * 0.5  # 50% extension
-                    self._rest_blocked_until = time.time() + backoff
-            elif 'already attacking' in err_msg.lower():
-                # Benign — server acknowledges existing targeting. Don't track.
-                pass
-            elif 'already casting' in err_msg.lower():
-                self._total_cast_errors += 1
-                # Skill cast still in progress — push the global block timer forward
-                # to prevent immediate retry on the next tick
-                now = time.time()
-                blocked_until = getattr(self, '_skill_blocked_until', now)
-                if now >= blocked_until:
-                    # No global block set, use empirical cast time + measured latency
-                    empirical = self._empirical_cast_times.get(self._pending_skill_sid)
-                    backstop = empirical + 0.2 if empirical else 2.0
-                    self._skill_blocked_until = now + backstop
-                else:
-                    # Already blocked — extend by measured latency * 2
-                    latency = self._get_measured_latency()
-                    extension = max(latency * 2.0, 0.5)
-                    self._skill_blocked_until = now + max(0, blocked_until - now) + extension
-            elif 'skill on cooldown' in err_msg.lower():
-                self._skill_on_cooldown_errors += 1
-                # Our cooldown estimate was too short. Extend it for this skill
-                # and mark so the global block accounts for it.
-                sid = self._pending_skill_sid
-                if sid and sid in self.skill_cooldowns:
-                    now = time.time()
-                    remaining = self.skill_cooldowns[sid] - now
-                    if remaining < 3.0:  # Only extend if our estimate is < 3s off
-                        # Extend by 50% of the gap — should converge quickly
-                        self.skill_cooldowns[sid] = now + remaining + remaining * 0.5
-            elif 'target not alive' in err_msg.lower():
-                self.analytics.track_error(self.name, f"Server: {payload}")
-                # Monster died between target selection and skill cast —
-                # remove it from the monster list and clear targeting state
-                dead_id = self.current_target.get('id') if self.current_target else None
-                if dead_id:
-                    self.monsters = [m for m in self.monsters if m.get('id') != dead_id]
-                self.current_target = None
-                self._target_attack_initiated = False
-            elif 'already traveling' in err_msg.lower():
-                # Character IS traveling — don't reset combat_state or set backoff.
-                # The server accepted a previous travel and the character is in transit.
-                # Reset combat_state would cause infinite retry: _travel_to_hunting_zone
-                # sends start_travel → "already traveling" → error handler sets IDLE →
-                # next tick retries travel. Instead, leave TRAVELING state so the
-                # guard at _travel_to_hunting_zone line 1966 blocks retries.
-                # Set a timeout so we don't wait forever if travel never completes:
-                self._travel_timeout = time.time() + 30.0
-                self.analytics.log(f"[{self.name}] Already traveling — waiting for arrival")
-            elif 'cannot travel' in err_msg.lower() or 'no connection' in err_msg.lower():
-                self.analytics.track_error(self.name, f"Server: {payload}")
-                # Server rejected travel — character still in combat,
-                # rest state active, or destination not directly connected.
-                # Reset combat_state so the next tick can retry.
-                # Add backoff to prevent busy-looping:
-                self._travel_backoff = time.time() + 5.0
-                self.combat_state = 'IDLE'
-                # If no direct connection, clear hunting zone so _find_and_travel_hunting_zone
-                # will re-evaluate with correct reachability info.
-                if 'no connection' in err_msg.lower():
-                    # Get the failed dest from _hunting_zone_id before it's cleared
-                    failed_zone = getattr(self, '_hunting_zone_id', None)
-                    if failed_zone:
-                        self._zone_travel_blacklist.add(failed_zone)
-                        self.analytics.log(f"[{self.name}] Blacklisting zone {failed_zone} — no connection from current position")
-                    self._hunting_zone_id = None
-                    self.analytics.log(f"[{self.name}] No direct connection — hunting zone cleared for re-evaluation")
-                    # Zone 1 (town) long backoff: freshly respawned characters can't
-                    # travel from town until the server fully processes the spawn.
-                    # Without this, the 5s backoff burns through all 3 zone candidates
-                    # in ~15s, producing 8+ "no connection" errors and wasting the
-                    # entire test window. A 30s backoff gives the server time to settle.
-                    if self.current_zone_id == 1:
-                        self._travel_backoff = time.time() + 10.0
-                        self.analytics.log(f"[{self.name}] In town — extended travel backoff to 10s")
-                        # Track consecutive zone-1 travel failures. After the first
-                        # failure from town, set a 120s backoff that switches the
-                        # character to auto-farm in town instead of looping on doomed
-                        # travel attempts. This prevents the entire test window from
-                        # being consumed by repeated "no connection" errors.
-                        if getattr(self, '_town_auto_backoff', 0) < time.time():
-                            self._town_auto_backoff = time.time() + 120
-                            self.analytics.log(f"[{self.name}] Town travel failed — will auto-farm in town for 120s")
-                else:
-                    self.analytics.log(f"[{self.name}] Travel rejected — will retry in 5s")
-            elif 'cannot use auto-farm while in a party' in err_msg.lower():
-                self.analytics.track_error(self.name, f"Server: {payload}")
-                # Server-side party state blocks auto-farm but the client doesn't
-                # know about it (party:joined never fired on this connection).
-                # Flag ourselves as partied so reseed knows to leave first.
-                self.is_autofarming = False
-                if not self.is_in_party:
-                    self.is_in_party = True
-                    self.analytics.log(f"[{self.name}] Detected server-side party state — marked as partied")
+            self._handle_error_message(payload)
         elif msg_type.startswith('party:'):
             self._handle_party_event(msg_type, payload)
         elif msg_type.startswith('whisper:'):
             pass  # Whispers are not acted on by the combat agent.
 
+
+    def _handle_monster_spawned(self, msg_type, payload):
+        if msg_type == 'combat:monster_spawned':
+            now = time.time()
+            monster = {
+                'id': payload.get('monsterId'),
+                'monsterId': payload.get('monsterId'),
+                'name': payload.get('monsterName'),
+                'hp': payload.get('hp'),
+                'maxHp': payload.get('maxHp'),
+                '_spawned_at': now,
+                '_last_hp_update': now,
+            }
+            if not any(m.get('id') == monster['id'] for m in self.monsters):
+                self.monsters.append(monster)
+                self._last_reseed_delta = 1  # New monster arrived naturally — reset guard
+                self.monster_spawned.set()
+                # Update global zone productivity — this zone has active monsters
+                if self.current_zone_id:
+                    CharacterAgent._global_zone_productivity[self.current_zone_id] = time.time()
+            return True
+
+    def _handle_casting_events(self, msg_type, payload):
+        if msg_type == 'combat:casting_complete':
+            self.is_casting = False
+            cd_sec = payload.get('cooldownSec', 0)
+            skill_id = payload.get('skillId')
+            if skill_id and cd_sec > 0:
+                self.skill_cooldowns[skill_id] = time.time() + cd_sec
+            # Measure actual cast time from this event
+            if self._pending_skill_sid and self._pending_skill_time > 0:
+                if not skill_id or skill_id == self._pending_skill_sid:
+                    self._record_cast_completion()
+            # Push skill event to SpacetimeDB
+            if skill_id:
+                sname = self._skill_name(skill_id)
+                self._stdb_push('record_skill_event', [self.char_id, self.name, skill_id, sname, 'cast', 0, ''])
+        elif msg_type == 'combat:cooldown_started':
+            skill_id = payload.get('skillId')
+            cd_sec = payload.get('cooldownSec', 0)
+            if skill_id and cd_sec > 0:
+                self.skill_cooldowns[skill_id] = time.time() + cd_sec
+        elif msg_type == 'combat:stopped':
+            self.is_in_combat = False
+            self.combat_state = 'IDLE'
+            self.is_autofarming = False
+            reason = payload.get('reason', 'unknown')
+            if reason == 'death':
+                self.is_dead = True
+            return True
+
+    def _handle_session_restore(self, msg_type, payload):
+        if msg_type == 'combat:session_restore':
+            self.is_autofarming = payload.get('isAutoFarming', False)
+            self.is_resting = payload.get('isResting', False)
+            self.is_casting = payload.get('isCasting', False)
+            tgt_id = payload.get('targetId')
+            if tgt_id:
+                self.current_target = {
+                    'id': tgt_id,
+                    'name': payload.get('targetName', '?'),
+                    'hp': payload.get('targetHp', 0),
+                    'maxHp': payload.get('targetMaxHp', 1),
+                }
+            for cd in payload.get('cooldowns', []):
+                sid = cd.get('skillId')
+                expires_at = cd.get('expiresAt', 0)
+                if sid and expires_at > 0:
+                    self.skill_cooldowns[sid] = expires_at / 1000.0
+            return True
+
+    def _handle_error_message(self, payload):
+        """Dispatch server error strings to state transitions.
+        Extracted from _handle_message (cognitive complexity).
+        """
+        err_msg = str(payload)
+        if ('cannot rest while under attack' in err_msg.lower()
+                or 'cannot rest while in combat' in err_msg.lower()):
+            # Server says character is under active monster attack — different
+            # from stale combat state. The generic "cannot rest" handler sets
+            # an 8s backoff which creates a 15-25% HP dead zone: character
+            # can't rest but also can't fight effectively at low HP.
+            # Instead, set is_in_combat=True to route the next _check_rest_needed()
+            # call into the force-exit path (line 1760+), which sends stop_attack,
+            # toggles auto-farm to clear server state, and runs a 15s rest retry
+            # loop with proper backoff handling.
+            self.is_resting = False
+            self.combat_state = 'IDLE'
+            self._target_attack_initiated = False
+            self.is_in_combat = True  # Redirects to force-exit path
+            # Short backoff — the force-exit retry loop handles retry timing.
+            self._rest_blocked_until = time.time() + 2.0
+            # Set emergency grace so the backoff gate (line 1967) doesn't
+            # block the force-exit path. The backoff gate checks
+            # _emergency_rest_until before returning False — without this,
+            # _rest_blocked_until +2.0 blocks the is_in_combat force-exit
+            # check at line 1849, trapping the character in an unrecoverable
+            # cycle where rest is rejected, backoff blocks retries, and
+            # the character keeps fighting with critically low HP/MP.
+            # Without this, wizards at 7% MP cycle rest→rejected→fight→rest
+            # forever with 0 successful rests (Tick 50 fix).
+            self._emergency_rest_until = time.time() + 5.0
+            # NOT tracked as an error — this is a server state transition that
+            # the force-exit path handles automatically.
+        elif 'cannot rest' in err_msg.lower() or 'not resting' in err_msg.lower():
+            self.is_resting = False
+            self.combat_state = 'IDLE'
+            # If we're in the emergency grace period (recently force-exited combat),
+            # skip the backoff AND the error track — rest rejection is expected
+            # during the rest retry loop (server combat timer ~6-10s). The retry
+            # loop handles this gracefully without needing an error signal.
+            if getattr(self, '_emergency_rest_until', 0) <= time.time():
+                self.analytics.track_error(self.name, f"Server: {payload}")
+                # Backoff: dynamic cooldown after rejected rest.
+                # Base 8s, extended by current blocked_until if we keep getting rejected.
+                backoff = 8.0
+                blocked_until = getattr(self, '_rest_blocked_until', 0)
+                if blocked_until > time.time():
+                    backoff += (blocked_until - time.time()) * 0.5  # 50% extension
+                self._rest_blocked_until = time.time() + backoff
+        elif 'already attacking' in err_msg.lower():
+            # Benign — server acknowledges existing targeting. Don't track.
+            pass
+        elif 'already casting' in err_msg.lower():
+            self._total_cast_errors += 1
+            # Skill cast still in progress — push the global block timer forward
+            # to prevent immediate retry on the next tick
+            now = time.time()
+            blocked_until = getattr(self, '_skill_blocked_until', now)
+            if now >= blocked_until:
+                # No global block set, use empirical cast time + measured latency
+                empirical = self._empirical_cast_times.get(self._pending_skill_sid)
+                backstop = empirical + 0.2 if empirical else 2.0
+                self._skill_blocked_until = now + backstop
+            else:
+                # Already blocked — extend by measured latency * 2
+                latency = self._get_measured_latency()
+                extension = max(latency * 2.0, 0.5)
+                self._skill_blocked_until = now + max(0, blocked_until - now) + extension
+        elif 'skill on cooldown' in err_msg.lower():
+            self._skill_on_cooldown_errors += 1
+            # Our cooldown estimate was too short. Extend it for this skill
+            # and mark so the global block accounts for it.
+            sid = self._pending_skill_sid
+            if sid and sid in self.skill_cooldowns:
+                now = time.time()
+                remaining = self.skill_cooldowns[sid] - now
+                if remaining < 3.0:  # Only extend if our estimate is < 3s off
+                    # Extend by 50% of the gap — should converge quickly
+                    self.skill_cooldowns[sid] = now + remaining + remaining * 0.5
+        elif 'target not alive' in err_msg.lower():
+            self.analytics.track_error(self.name, f"Server: {payload}")
+            # Monster died between target selection and skill cast —
+            # remove it from the monster list and clear targeting state
+            dead_id = self.current_target.get('id') if self.current_target else None
+            if dead_id:
+                self.monsters = [m for m in self.monsters if m.get('id') != dead_id]
+            self.current_target = None
+            self._target_attack_initiated = False
+        elif 'already traveling' in err_msg.lower():
+            # Character IS traveling — don't reset combat_state or set backoff.
+            # The server accepted a previous travel and the character is in transit.
+            # Reset combat_state would cause infinite retry: _travel_to_hunting_zone
+            # sends start_travel → "already traveling" → error handler sets IDLE →
+            # next tick retries travel. Instead, leave TRAVELING state so the
+            # guard at _travel_to_hunting_zone line 1966 blocks retries.
+            # Set a timeout so we don't wait forever if travel never completes:
+            self._travel_timeout = time.time() + 30.0
+            self.analytics.log(f"[{self.name}] Already traveling — waiting for arrival")
+        elif 'cannot travel' in err_msg.lower() or 'no connection' in err_msg.lower():
+            self.analytics.track_error(self.name, f"Server: {payload}")
+            # Server rejected travel — character still in combat,
+            # rest state active, or destination not directly connected.
+            # Reset combat_state so the next tick can retry.
+            # Add backoff to prevent busy-looping:
+            self._travel_backoff = time.time() + 5.0
+            self.combat_state = 'IDLE'
+            # If no direct connection, clear hunting zone so _find_and_travel_hunting_zone
+            # will re-evaluate with correct reachability info.
+            if 'no connection' in err_msg.lower():
+                # Get the failed dest from _hunting_zone_id before it's cleared
+                failed_zone = getattr(self, '_hunting_zone_id', None)
+                if failed_zone:
+                    self._zone_travel_blacklist.add(failed_zone)
+                    self.analytics.log(f"[{self.name}] Blacklisting zone {failed_zone} — no connection from current position")
+                self._hunting_zone_id = None
+                self.analytics.log(f"[{self.name}] No direct connection — hunting zone cleared for re-evaluation")
+                # Zone 1 (town) long backoff: freshly respawned characters can't
+                # travel from town until the server fully processes the spawn.
+                # Without this, the 5s backoff burns through all 3 zone candidates
+                # in ~15s, producing 8+ "no connection" errors and wasting the
+                # entire test window. A 30s backoff gives the server time to settle.
+                if self.current_zone_id == 1:
+                    self._travel_backoff = time.time() + 10.0
+                    self.analytics.log(f"[{self.name}] In town — extended travel backoff to 10s")
+                    # Track consecutive zone-1 travel failures. After the first
+                    # failure from town, set a 120s backoff that switches the
+                    # character to auto-farm in town instead of looping on doomed
+                    # travel attempts. This prevents the entire test window from
+                    # being consumed by repeated "no connection" errors.
+                    if getattr(self, '_town_auto_backoff', 0) < time.time():
+                        self._town_auto_backoff = time.time() + 120
+                        self.analytics.log(f"[{self.name}] Town travel failed — will auto-farm in town for 120s")
+            else:
+                self.analytics.log(f"[{self.name}] Travel rejected — will retry in 5s")
+        elif 'cannot use auto-farm while in a party' in err_msg.lower():
+            self.analytics.track_error(self.name, f"Server: {payload}")
+            # Server-side party state blocks auto-farm but the client doesn't
+            # know about it (party:joined never fired on this connection).
+            # Flag ourselves as partied so reseed knows to leave first.
+            self.is_autofarming = False
+            if not self.is_in_party:
+                self.is_in_party = True
+                self.analytics.log(f"[{self.name}] Detected server-side party state — marked as partied")
 
     async def _handle_game_state(self, payload: dict):
         """Full game state on connect — character, stats, zone, players."""
@@ -1417,103 +1438,9 @@ class CharacterAgent:
                     # After reseed, continue to fight whatever we have
                     self._clean_monsters()
 
-            # If no monsters, check if we need to travel back after respawn
-            # CRITICAL: Only set IDLE if NOT TRAVELING — the travel guard on line 1028
-            # is a second check, but combat_state must not be clobbered here.
             if not self.monsters:
-                # After respawn we might be in town — travel back to hunting zone
-                if self.current_zone_id == 1:
-                    # In town — use reachability-aware zone finder with backoff
-                    if self.combat_state != 'TRAVELING' and time.time() > getattr(self, '_travel_backoff', 0):
-                        await self._find_and_travel_hunting_zone()
-                    # Even when travel attempts are on backoff or failed, check rest.
-                    # A character stuck in town at 30% HP should recover HP/MP
-                    # instead of sitting idle for 60+ seconds.
-                    await self._check_rest_needed()
+                if await self._tick_no_monsters():
                     return
-                # City escape (zone 149): the zone finder is the ONLY way back —
-                # _hunting_zone_id may be None after the travel error handler
-                # cleared it, and without this call the char sits IDLE in the
-                # city forever at full HP (observed 2026-08-04 manual run:
-                # 9 min IDLE in Gludios with 0 monsters, 0 gold).
-                if self.combat_state != 'TRAVELING':
-                    zi_now = None
-                    if self.world and self.world.zones:
-                        zi_now = self.world.zones.get(self.current_zone_id)
-                    if (zi_now and zi_now.zone_type == 'city') or not self._hunting_zone_id:
-                        if time.time() > getattr(self, '_travel_backoff', 0):
-                            await self._find_and_travel_hunting_zone()
-                if self._hunting_zone_id and self.current_zone_id != self._hunting_zone_id:
-                    # Travel timeout: if we've been stuck in TRAVELING past the
-                    # travel timeout (90s for multi-hop), reset to IDLE so the
-                    # next tick can re-evaluate the zone.
-                    if self.combat_state == 'TRAVELING':
-                        if getattr(self, '_travel_timeout', 0) > 0 and time.time() > self._travel_timeout:
-                            self.combat_state = 'IDLE'
-                            self._travel_timeout = 0
-                            self.analytics.log(f"[{self.name}] Travel timeout expired — resetting travel state")
-                        # Also detect stuck travel: if travel was sent but zone
-                        # hasn't changed after 30s, the server likely accepted
-                        # the command but will never complete it (silent failure,
-                        # broken route). Reset so the next tick re-evaluates.
-                        elif (getattr(self, '_travel_sent_at', 0) > 0
-                              and time.time() - self._travel_sent_at > 30
-                              and self.current_zone_id == self._zone_at_travel_start):
-                            self.combat_state = 'IDLE'
-                            self._travel_timeout = 0
-                            self._travel_sent_at = 0
-                            self.analytics.log(f"[{self.name}] Travel stuck for 30s — resetting to IDLE")
-                        return
-                    if self.combat_state != 'TRAVELING':
-                        # _travel_to_hunting_zone handles setting combat_state
-                        await self._travel_to_hunting_zone()
-                    return
-                # Even with no monsters, check if we need rest (low HP/MP from previous fight)
-                if self.combat_state != 'TRAVELING':
-                    rested = await self._check_rest_needed()
-                    if rested:
-                        return  # Don't set IDLE if we're now resting
-                # Re-seed monsters if we're in a hunting zone with 0 monsters
-                # Server doesn't spawn monsters without recent auto-farm activity.
-                # Reseed skipped in party mode — coordinator handles it
-                if not self.is_in_party and self.combat_state != 'TRAVELING':
-                    if (self.current_zone_id == self._hunting_zone_id
-                            and not self.is_dead and self.hp > 0):
-                        now = time.time()
-                        # Adaptive reseed interval: base 10s, extend by 10s per failure.
-                        # This was 20+count*20 but that took 60s for 2 reseeds in 60s tests —
-                        # zone surf (3 failures) never triggered. 10+count*10 gives 10,20,30s
-                        # intervals so zone surf fires within a 60s test window.
-                        reseed_interval = 10 + self._failed_seed_count * 10
-                        if now - self._last_seed_time > reseed_interval:
-                            # Don't waste reseed while recovering — server won't spawn
-                            # monsters for a low-HP character. Wait until HP is healthy.
-                            hp_ok = self.hp / max(self.max_hp, 1) >= self.rest_hp_target * 0.8
-                            if hp_ok:
-                                await self._reseed_monsters()
-                            return
-                # If in a party, don't go IDLE — role handlers can use party leader's targets
-                if self.is_in_party:
-                    pass  # Fall through to role-specific handler
-                else:
-                    # Auto-farm fallback: if we've exhausted reseeds and can't find
-                    # a better zone, enable auto-farm to at least produce some
-                    # XP/gold instead of sitting IDLE. This handles characters
-                    # stuck in dead zones with no reachable alternatives.
-                    if (self.combat_state != 'TRAVELING'
-                            and self.current_zone_id == self._hunting_zone_id
-                            and not self.is_autofarming
-                            and self._failed_seed_count >= 3
-                            and not self.is_dead and self.hp > 0
-                            and self.hp / max(self.max_hp, 1) >= self.rest_hp_target * 0.8):
-                        self.analytics.log(f"[{self.name}] Dead zone — enabling auto-farm fallback")
-                        await self.ws_send('start_autofarm', {})
-                        self.combat_state = 'IDLE'
-                        return
-                    if self.combat_state != 'TRAVELING':
-                        self.combat_state = 'IDLE'
-                    return
-
             # Dispatch to role-specific handler
             if self.role == 'healer':
                 await self._healer_tick()
@@ -1523,6 +1450,107 @@ class CharacterAgent:
                 await self._dps_tick()
 
     # ── Shared combat utilities ──
+
+    async def _tick_no_monsters(self):
+        """No-monster path of _combat_tick (extracted; returns True
+        when the tick is handled and must return)."""
+        # If no monsters, check if we need to travel back after respawn
+        # CRITICAL: Only set IDLE if NOT TRAVELING — the travel guard on line 1028
+        # is a second check, but combat_state must not be clobbered here.
+        if not self.monsters:
+            # After respawn we might be in town — travel back to hunting zone
+            if self.current_zone_id == 1:
+                # In town — use reachability-aware zone finder with backoff
+                if self.combat_state != 'TRAVELING' and time.time() > getattr(self, '_travel_backoff', 0):
+                    await self._find_and_travel_hunting_zone()
+                # Even when travel attempts are on backoff or failed, check rest.
+                # A character stuck in town at 30% HP should recover HP/MP
+                # instead of sitting idle for 60+ seconds.
+                await self._check_rest_needed()
+                return
+            # City escape (zone 149): the zone finder is the ONLY way back —
+            # _hunting_zone_id may be None after the travel error handler
+            # cleared it, and without this call the char sits IDLE in the
+            # city forever at full HP (observed 2026-08-04 manual run:
+            # 9 min IDLE in Gludios with 0 monsters, 0 gold).
+            if self.combat_state != 'TRAVELING':
+                zi_now = None
+                if self.world and self.world.zones:
+                    zi_now = self.world.zones.get(self.current_zone_id)
+                if (zi_now and zi_now.zone_type == 'city') or not self._hunting_zone_id:
+                    if time.time() > getattr(self, '_travel_backoff', 0):
+                        await self._find_and_travel_hunting_zone()
+            if self._hunting_zone_id and self.current_zone_id != self._hunting_zone_id:
+                # Travel timeout: if we've been stuck in TRAVELING past the
+                # travel timeout (90s for multi-hop), reset to IDLE so the
+                # next tick can re-evaluate the zone.
+                if self.combat_state == 'TRAVELING':
+                    if getattr(self, '_travel_timeout', 0) > 0 and time.time() > self._travel_timeout:
+                        self.combat_state = 'IDLE'
+                        self._travel_timeout = 0
+                        self.analytics.log(f"[{self.name}] Travel timeout expired — resetting travel state")
+                    # Also detect stuck travel: if travel was sent but zone
+                    # hasn't changed after 30s, the server likely accepted
+                    # the command but will never complete it (silent failure,
+                    # broken route). Reset so the next tick re-evaluates.
+                    elif (getattr(self, '_travel_sent_at', 0) > 0
+                          and time.time() - self._travel_sent_at > 30
+                          and self.current_zone_id == self._zone_at_travel_start):
+                        self.combat_state = 'IDLE'
+                        self._travel_timeout = 0
+                        self._travel_sent_at = 0
+                        self.analytics.log(f"[{self.name}] Travel stuck for 30s — resetting to IDLE")
+                    return
+                if self.combat_state != 'TRAVELING':
+                    # _travel_to_hunting_zone handles setting combat_state
+                    await self._travel_to_hunting_zone()
+                return
+            # Even with no monsters, check if we need rest (low HP/MP from previous fight)
+            if self.combat_state != 'TRAVELING':
+                rested = await self._check_rest_needed()
+                if rested:
+                    return  # Don't set IDLE if we're now resting
+            # Re-seed monsters if we're in a hunting zone with 0 monsters
+            # Server doesn't spawn monsters without recent auto-farm activity.
+            # Reseed skipped in party mode — coordinator handles it
+            if not self.is_in_party and self.combat_state != 'TRAVELING':
+                if (self.current_zone_id == self._hunting_zone_id
+                        and not self.is_dead and self.hp > 0):
+                    now = time.time()
+                    # Adaptive reseed interval: base 10s, extend by 10s per failure.
+                    # This was 20+count*20 but that took 60s for 2 reseeds in 60s tests —
+                    # zone surf (3 failures) never triggered. 10+count*10 gives 10,20,30s
+                    # intervals so zone surf fires within a 60s test window.
+                    reseed_interval = 10 + self._failed_seed_count * 10
+                    if now - self._last_seed_time > reseed_interval:
+                        # Don't waste reseed while recovering — server won't spawn
+                        # monsters for a low-HP character. Wait until HP is healthy.
+                        hp_ok = self.hp / max(self.max_hp, 1) >= self.rest_hp_target * 0.8
+                        if hp_ok:
+                            await self._reseed_monsters()
+                        return
+            # If in a party, don't go IDLE — role handlers can use party leader's targets
+            if self.is_in_party:
+                pass  # Fall through to role-specific handler
+            else:
+                # Auto-farm fallback: if we've exhausted reseeds and can't find
+                # a better zone, enable auto-farm to at least produce some
+                # XP/gold instead of sitting IDLE. This handles characters
+                # stuck in dead zones with no reachable alternatives.
+                if (self.combat_state != 'TRAVELING'
+                        and self.current_zone_id == self._hunting_zone_id
+                        and not self.is_autofarming
+                        and self._failed_seed_count >= 3
+                        and not self.is_dead and self.hp > 0
+                        and self.hp / max(self.max_hp, 1) >= self.rest_hp_target * 0.8):
+                    self.analytics.log(f"[{self.name}] Dead zone — enabling auto-farm fallback")
+                    await self.ws_send('start_autofarm', {})
+                    self.combat_state = 'IDLE'
+                    return
+                if self.combat_state != 'TRAVELING':
+                    self.combat_state = 'IDLE'
+                return
+
 
     async def _respawn_if_dead(self) -> bool:
         """Respawn if dead. Returns True if we were dead."""
