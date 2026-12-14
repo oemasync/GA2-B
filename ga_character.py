@@ -2539,15 +2539,50 @@ class CharacterAgent:
                 return True
         return False
 
+    def _reachable_zone_ids(self, connections):
+        """Zones directly connected to current_zone_id (both directions)."""
+        reachable_ids = set()
+        for c in connections:
+            if c.get('zoneAId') == self.current_zone_id:
+                reachable_ids.add(c['zoneBId'])
+            if c.get('zoneBId') == self.current_zone_id:
+                reachable_ids.add(c['zoneAId'])
+        return reachable_ids
+
+    def _zone_finder_candidates(self, zones_info, reachable_ids, now):
+        """Scored reachable hunting-ground candidates for the zone finder."""
+        candidates = []
+        for zid, info in zones_info.items():
+            if zid in self._zone_travel_blacklist:
+                continue  # Skip zones that failed travel
+            if info.get('type') == 'hunting_ground' and zid in reachable_ids:
+                last_prod = CharacterAgent._global_zone_productivity.get(zid, 0)
+                prod_bonus = 500 if (last_prod > 0 and now - last_prod < 300) else 0
+                candidates.append((self._zone_candidate_score(zid, info, prod_bonus), zid, info['name']))
+        return candidates
+
+    async def _zone_finder_clear_and_town_fallback(self):
+        """No candidate: clear blacklist/hunting zone; town auto-farm fallback."""
+        self.analytics.log(f"[{self.name}] Could not find hunting zone for Lv{self.level} — clearing blacklist to retry flaky zones")
+        # A zone that flaked once ("no connection") must not be banned
+        # forever — the server's routing is inconsistent with the API map
+        # (149→64188 works sometimes, fails others; observed 2026-08-04).
+        # Clear the blacklist so the next tick retries the real hunting
+        # grounds instead of looping "Could not find" for 9+ minutes.
+        self._zone_travel_blacklist.clear()
+        self._hunting_zone_id = None
+        # When stuck in town (zone 1) with no reachable hunting zones,
+        # enable auto-farm as a productive fallback instead of looping
+        # on failed travel attempts that consume the entire test window.
+        if self.current_zone_id == 1 and not self.is_autofarming:
+            self._town_auto_backoff = time.time() + 120
+            self.analytics.log(f"[{self.name}] Stuck in town — enabling auto-farm as fallback (120s cooldown)")
+            await self.ws_send(MSG_COMBAT_TOGGLE_AUTOFARM, {})
+            self.is_autofarming = True
+
     async def _find_and_travel_hunting_zone(self):
-        '''Fetch zone map from REST and travel to best zone for level.
-        Used when character connects in town with no known hunting zone.
-        NOTE: The old guard (line 2073) returned immediately if current_zone_id
-        wasn't town AND _hunting_zone_id was set. But _save_hunting_zone() can
-        save non-hunting zones (e.g., city type=city like Zone 149 Gludios),
-        causing the guard to silently skip zone validation. The inner early-exit
-        at "Already in valid hunting zone" does the actual type check, so the
-        outer guard is removed.'''
+        """Fetch zone map from REST and travel to best zone for level.
+        Used when character connects in town with no known hunting zone."""
         if await self._town_backoff_guard():
             return
         self.analytics.log(f"[{self.name}] Finding hunting zone for Lv{self.level}...")
@@ -2558,33 +2593,8 @@ class CharacterAgent:
                 now = time.time()
                 if self._stay_if_valid_current_zone(zones_info.get(self.current_zone_id), now):
                     return
-                # Also build connection map for route-finding
-                connections = map_data.get('connections', [])
-                reachable_ids = set()
-                for c in connections:
-                    if c.get('zoneAId') == self.current_zone_id:
-                        reachable_ids.add(c['zoneBId'])
-                    if c.get('zoneBId') == self.current_zone_id:
-                        reachable_ids.add(c['zoneAId'])
-                # Find best hunting ground for level — ONLY directly reachable zones.
-                # Travel to non-reachable zones fails with "no connection between these
-                # zones" (start_travel only accepts single-hop paths). If no reachable
-                # zone matches the level range, relax the level constraint rather than
-                # picking an unreachable zone that will fail on arrival.
-                # ENHANCED: Prefer zones with recent monster activity (global productivity)
-                # and allow up to 5 levels above zone max for highly productive zones.
-                now = time.time()
-                candidates = []
-                for zid, info in zones_info.items():
-                    if zid in self._zone_travel_blacklist:
-                        continue  # Skip zones that failed travel
-                    if info.get('type') == 'hunting_ground':
-                        reachable = zid in reachable_ids
-                        if reachable:
-                            # Productivity bonus: zones with monsters in last 5 min
-                            last_prod = CharacterAgent._global_zone_productivity.get(zid, 0)
-                            prod_bonus = 500 if (last_prod > 0 and now - last_prod < 300) else 0
-                            candidates.append((self._zone_candidate_score(zid, info, prod_bonus), zid, info['name']))
+                reachable_ids = self._reachable_zone_ids(map_data.get('connections', []))
+                candidates = self._zone_finder_candidates(zones_info, reachable_ids, now)
                 handled, candidates = await self._blacklist_recovery(zones_info, reachable_ids, now, candidates)
                 if handled:
                     return
@@ -2596,41 +2606,15 @@ class CharacterAgent:
                     self._hunting_zone_id = best_id
                     if self.current_zone_id != best_id:
                         self.analytics.log(f"[{self.name}] Traveling to {best_id}...")
-                        # Use _travel_to_hunting_zone which handles combat/rest
-                        # cancel and backoff. The hunting zone is already set above.
                         await self._travel_to_hunting_zone()
                         return
                 elif await self._fallback_city_or_multihop(zones_info, reachable_ids):
                     return
-            self.analytics.log(f"[{self.name}] Could not find hunting zone for Lv{self.level} — clearing blacklist to retry flaky zones")
-            # A zone that flaked once ("no connection") must not be banned
-            # forever — the server's routing is inconsistent with the API map
-            # (149→64188 works sometimes, fails others; observed 2026-08-04).
-            # Clear the blacklist so the next tick retries the real hunting
-            # grounds instead of looping "Could not find" for 9+ minutes.
-            self._zone_travel_blacklist.clear()
-            self._hunting_zone_id = None
-            # When stuck in town (zone 1) with no reachable hunting zones,
-            # enable auto-farm as a productive fallback instead of looping
-            # on failed travel attempts that consume the entire test window.
-            # The town has basic spawns and keeps the character active until
-            # the backoff expires and _find_and_travel_hunting_zone retries.
-            # Condition: in zone 1 AND not already auto-farming. The backoff
-            # is also set here as a guard for the function-level backoff check,
-            # but the auto-farm should activate regardless of backoff state.
-            if self.current_zone_id == 1 and not self.is_autofarming:
-                self._town_auto_backoff = time.time() + 120
-                self.analytics.log(f"[{self.name}] Stuck in town — enabling auto-farm as fallback (120s cooldown)")
-                await self.ws_send(MSG_COMBAT_TOGGLE_AUTOFARM, {})
-                self.is_autofarming = True
+            await self._zone_finder_clear_and_town_fallback()
         except Exception as e:
             self.analytics.track_error(self.name, f'zone find: {e}')
             # Clear hunting zone on error so we don't try to travel to a broken state
             self._hunting_zone_id = None
-
-    # ═════════════════════════════════════════
-    # ROLE-BASED COMBAT AI
-    # ═════════════════════════════════════════
 
     async def _dps_tick(self):
         """DPS combat — focus fire the tank's target, nuke it down."""
