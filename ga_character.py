@@ -1701,36 +1701,75 @@ class CharacterAgent:
             return False
         return False
 
+    async def _rest_cancel_if_threat(self):
+        """Cancel rest when combat resumes (past grace / recovered HP).
+
+        Returns True when rest was cancelled by this check, False to
+        keep resting. Both call sites share the keep-resting rules:
+        HP below target, or still inside the emergency grace window.
+        """
+        hp_pct = self.hp / max(self.max_hp, 1)
+        if hp_pct < self.rest_hp_target:
+            self._emergency_rest_until = time.time() + 5.0
+            return False
+        if getattr(self, '_emergency_rest_until', 0) > time.time():
+            return False
+        await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
+        self.is_resting = False
+        self.combat_state = 'IDLE'
+        return True
+
+    def _rest_sample_regen(self):
+        """15s-window empirical regen sampling (no-op before window)."""
+        if self._regen_sample_start == 0:
+            self._regen_sample_start = time.time()
+            self._regen_sample_hp = self.hp
+            self._regen_sample_mp = self.mp
+        elif time.time() - self._regen_sample_start >= 5.0:
+            elapsed = time.time() - self._regen_sample_start
+            hp_rate = (self.hp - self._regen_sample_hp) / elapsed
+            mp_rate = (self.mp - self._regen_sample_mp) / elapsed
+            if 0 < hp_rate < self.max_hp * 0.5:  # Sanity
+                if self._empirical_hp_regen is None:
+                    self._empirical_hp_regen = hp_rate
+                else:
+                    self._empirical_hp_regen = self._empirical_hp_regen * 0.7 + hp_rate * 0.3
+            if 0 < mp_rate < self.max_mp * 0.5:
+                if self._empirical_mp_regen is None:
+                    self._empirical_mp_regen = mp_rate
+                else:
+                    self._empirical_mp_regen = self._empirical_mp_regen * 0.7 + mp_rate * 0.3
+            self._regen_samples += 1
+            self._regen_sample_start = time.time()
+            self._regen_sample_hp = self.hp
+            self._regen_sample_mp = self.mp
+
+    def _rest_timeout_seconds(self):
+        """Dynamic rest timeout from missing HP/MP and regen rates."""
+        missing_hp = self.max_hp * self.rest_hp_target - self.hp
+        missing_mp = self.max_mp * self.rest_mp_target - self.mp
+        regen_hp_sec = self._empirical_hp_regen if self._empirical_hp_regen and self._regen_samples >= 2 else self.max_hp * 0.05
+        regen_mp_sec = self._empirical_mp_regen if self._empirical_mp_regen and self._regen_samples >= 2 else self.max_mp * 0.03
+        time_to_full = max(missing_hp / max(regen_hp_sec, 1),
+                           missing_mp / max(regen_mp_sec, 1)) + 3.0  # 3s buffer
+        return max(15.0, min(time_to_full, 60.0))
+
     async def _rest_tick(self, hp_pct, mp_pct):
         """Resting-state path of _check_rest_needed. Returns True
         when still resting, False when rest was cancelled."""
         if self.is_resting:
             self.combat_state = 'RESTING'
-            # If in combat while resting, check if we should cancel rest and fight.
-            # But if HP is critically low (below rest_hp_target), KEEP RESTING even
-            # with monsters — fighting at low HP produces 0 kills and just drains more
-            # HP in a rest-cancel loop. Only stop resting when HP recovers enough to
-            # fight effectively.
+            # If in combat while resting, cancel rest and fight — but keep
+            # resting while below the HP target or inside the grace window
+            # (fighting at low HP drains more HP in a rest-cancel loop).
             if self.is_in_combat or self.monsters or self.is_autofarming:
-                hp_pct = self.hp / max(self.max_hp, 1)
-                # Keep resting if HP below target — ignore monsters until recovered.
-                # Extend grace period to prevent rest-cancel loop.
-                if hp_pct < self.rest_hp_target:
-                    self._emergency_rest_until = time.time() + 5.0
-                elif getattr(self, '_emergency_rest_until', 0) > time.time():
-                    pass  # Stay resting during grace period
-                else:
-                    await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
-                    self.is_resting = False
-                    self.combat_state = 'IDLE'
+                if await self._rest_cancel_if_threat():
                     return False
-            # If we're taking damage while resting (monsters attacking), cancel rest
-            # But not during emergency grace period — HP fluctuations are normal during recovery.
-            # Also keep resting if HP is below rest_hp_target (same logic as above).
+            # If taking damage while resting, cancel rest — same keep-resting
+            # rules, plus baseline reset during grace.
             if self.hp < self._hp_at_rest_start:
                 hp_pct = self.hp / max(self.max_hp, 1)
                 if hp_pct < self.rest_hp_target:
-                    # HP loss while still below target — keep resting, extend grace
                     self._emergency_rest_until = time.time() + 5.0
                     self._hp_at_rest_start = self.hp  # Reset baseline
                 elif getattr(self, '_emergency_rest_until', 0) > time.time():
@@ -1740,42 +1779,8 @@ class CharacterAgent:
                     self.is_resting = False
                     self.combat_state = 'IDLE'
                     return False
-            # Rest timeout — dynamic: estimate time to reach targets based on
-            # how much HP/MP is missing. Uses empirical regen rates if available.
-            missing_hp = self.max_hp * self.rest_hp_target - self.hp
-            missing_mp = self.max_mp * self.rest_mp_target - self.mp
-            # Sample regen every 5s to build empirical rates
-            if self._regen_sample_start == 0:
-                self._regen_sample_start = time.time()
-                self._regen_sample_hp = self.hp
-                self._regen_sample_mp = self.mp
-            elif time.time() - self._regen_sample_start >= 5.0:
-                elapsed = time.time() - self._regen_sample_start
-                hp_rate = (self.hp - self._regen_sample_hp) / elapsed
-                mp_rate = (self.mp - self._regen_sample_mp) / elapsed
-                if hp_rate > 0 and hp_rate < self.max_hp * 0.5:  # Sanity
-                    if self._empirical_hp_regen is None:
-                        self._empirical_hp_regen = hp_rate
-                    else:
-                        self._empirical_hp_regen = self._empirical_hp_regen * 0.7 + hp_rate * 0.3
-                if mp_rate > 0 and mp_rate < self.max_mp * 0.5:
-                    if self._empirical_mp_regen is None:
-                        self._empirical_mp_regen = mp_rate
-                    else:
-                        self._empirical_mp_regen = self._empirical_mp_regen * 0.7 + mp_rate * 0.3
-                self._regen_samples += 1
-                self._regen_sample_start = time.time()
-                self._regen_sample_hp = self.hp
-                self._regen_sample_mp = self.mp
-            # Use empirical regen if we have samples, otherwise conservative estimate
-            regen_hp_sec = self._empirical_hp_regen if self._empirical_hp_regen and self._regen_samples >= 2 else self.max_hp * 0.05
-            regen_mp_sec = self._empirical_mp_regen if self._empirical_mp_regen and self._regen_samples >= 2 else self.max_mp * 0.03
-            time_to_full = max(
-                missing_hp / max(regen_hp_sec, 1),
-                missing_mp / max(regen_mp_sec, 1)
-            ) + 3.0  # 3s buffer
-            rest_timeout = max(15.0, min(time_to_full, 60.0))
-            if time.time() - self._rest_start_time > rest_timeout:
+            self._rest_sample_regen()
+            if time.time() - self._rest_start_time > self._rest_timeout_seconds():
                 await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
                 self.is_resting = False
                 self.combat_state = 'IDLE'
@@ -1788,7 +1793,6 @@ class CharacterAgent:
             if self.hp > self._hp_at_rest_start:
                 self._hp_at_rest_start = self.hp
             return True
-
 
     def _clean_monsters(self):
         """Remove dead and stale monsters from list."""
