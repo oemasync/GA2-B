@@ -363,6 +363,91 @@ def _free_slot_candidate(rest, cid_list, except_cid):
     return max(farmers, key=lambda x: cid_list.index(x))
 
 
+async def _pause_and_resume(rest, victim):
+    """Pause victim farmer briefly; returns (was_paused, logmsg)."""
+    if victim is None:
+        return False, None
+    ok, msg = await toggle_af(rest, victim, CHARACTERS[victim], on=False)
+    await asyncio.sleep(2)
+    return True, f'{CHARACTERS[victim]["name"]}:pause:{msg}'
+
+
+async def _resume_victim(rest, victim):
+    if victim is not None and rest_af(rest, victim) is not True:
+        ok, msg = await toggle_af(rest, victim, CHARACTERS[victim], on=True)
+        await asyncio.sleep(2)
+        return f'{CHARACTERS[victim]["name"]}:resume:{msg}'
+    return None
+
+
+async def _travel_and_af_on(rest, cid, cfg, zone, label='travel'):
+    """Travel to zone then toggle AF on while slot is free; returns log lines."""
+    lines = []
+    ok, msg = await travel_to_zone(rest, cid, cfg, zone)
+    lines.append(f'{cfg["name"]}:{label}:{msg}')
+    await asyncio.sleep(2)
+    if rest_af(rest, cid) is not True:
+        ok, msg = await toggle_af(rest, cid, cfg, on=True)
+        lines.append(f'{cfg["name"]}:af:{msg}')
+        await asyncio.sleep(2)
+    return lines
+
+
+async def _ensure_dead(rest, cid, cfg, cid_list, target_zone, out):
+    was_sheltered = cid in _sheltered
+    victim = _free_slot_candidate(rest, cid_list, cid)
+    _, pause_msg = await _pause_and_resume(rest, victim)
+    if pause_msg:
+        out.append(pause_msg)
+    ok, msg = await respawn_char(rest, cid, cfg)
+    out.append(f'{cfg["name"]}:respawn:{msg}')
+    await asyncio.sleep(2)
+    if was_sheltered:
+        ok, msg = await travel_to_zone(rest, cid, cfg, SAFE_ZONE)
+        out.append(f'{cfg["name"]}:re-shelter:{msg}')
+        await asyncio.sleep(2)
+        resume_msg = await _resume_victim(rest, victim)
+        if resume_msg:
+            out.append(resume_msg)
+        return out
+    out.extend(await _travel_and_af_on(rest, cid, cfg, target_zone))
+    resume_msg = await _resume_victim(rest, victim)
+    if resume_msg:
+        out.append(resume_msg)
+    return out
+
+
+async def _ensure_af_off_in_zone(rest, cid, cfg, cid_list, st, out):
+    """Alive+in-zone but AF off: shelter if slots held, else toggle with backoff."""
+    if rest_af(rest, cid) is True:
+        return out
+    others_farming = sum(1 for x in cid_list if x != cid and rest_af(rest, x) is True)
+    if others_farming >= 2:
+        if cid not in _sheltered and st.get('zone') != SAFE_ZONE:
+            try:
+                ok_t, msg_t = await travel_to_zone(rest, cid, cfg, SAFE_ZONE)
+                if ok_t:
+                    _sheltered[cid] = time.time()
+                out.append(f'{cfg["name"]}:af-wait-sheltered:{msg_t}')
+            except Exception as e:
+                out.append(f'{cfg["name"]}:af-wait-shelter-fail:{e}')
+        else:
+            out.append(f'{cfg["name"]}:af-wait (2 slots held, rotation governs)')
+        return out
+    if time.time() - _last_attempt[cid] < (2 ** _fail[cid]) * 10:
+        st2 = rest_state(rest, cid)
+        out.append(f'{cfg["name"]}:af-backoff (hp={st2.get("hp") if st2 else "?"})')
+        return out
+    _last_attempt[cid] = time.time()
+    ok, msg = await toggle_af(rest, cid, cfg, on=True)
+    if ok and 'OFF' in msg:
+        _fail[cid] += 1
+    else:
+        _fail[cid] = 0
+        out.append(f'{cfg["name"]}:af:{msg}')
+    return out
+
+
 async def ensure_char_working(rest, cid, cid_list, target_zone):
     """Ensure ONE char is alive, in its zone, and farming — pausing another
     farmer only as long as needed to free a WS slot. NEVER abandons the char.
@@ -372,110 +457,22 @@ async def ensure_char_working(rest, cid, cid_list, target_zone):
     st = rest_state(rest, cid)
     if st is None:
         return [f'{cfg["name"]}:char-not-found']
-
     if (st.get('hp') or 0) <= 0:
-        # Dead. Free a slot (pause any other farmer briefly), respawn + travel +
-        # toggle-AF (ALL need a WS), then restore the paused farmer.
-        was_sheltered = cid in _sheltered
-        victim = _free_slot_candidate(rest, cid_list, cid)
-        if victim is not None:
-            ok, msg = await toggle_af(rest, victim, CHARACTERS[victim], on=False)
-            out.append(f'{CHARACTERS[victim]["name"]}:pause:{msg}')
-            await asyncio.sleep(2)
-        ok, msg = await respawn_char(rest, cid, cfg)
-        out.append(f'{cfg["name"]}:respawn:{msg}')
-        await asyncio.sleep(2)
-        if was_sheltered:
-            # A sheltered char died in the safe city (rare — PvP etc). Restore
-            # the shelter: travel back to SAFE_ZONE and stay AF-off. Do NOT
-            # send it to the hunting zone (it's mid-rotation rest).
-            ok, msg = await travel_to_zone(rest, cid, cfg, SAFE_ZONE)
-            out.append(f'{cfg["name"]}:re-shelter:{msg}')
-            await asyncio.sleep(2)
-            if victim is not None and rest_af(rest, victim) is not True:
-                ok, msg = await toggle_af(rest, victim, CHARACTERS[victim], on=True)
-                out.append(f'{CHARACTERS[victim]["name"]}:resume:{msg}')
-                await asyncio.sleep(2)
-            return out
-        # after respawn char is in a town — travel to its zone
-        ok, msg = await travel_to_zone(rest, cid, cfg, target_zone)
-        out.append(f'{cfg["name"]}:travel:{msg}')
-        await asyncio.sleep(2)
-        # toggle AF ON while the slot is STILL free (2nd farmer paused) — a
-        # separate pass after resume would have no free slot to issue the toggle.
-        if rest_af(rest, cid) is not True:
-            ok, msg = await toggle_af(rest, cid, cfg, on=True)
-            out.append(f'{cfg["name"]}:af:{msg}')
-            await asyncio.sleep(2)
-        # restore the paused farmer LAST — after all the target's WS needs are done
-        if victim is not None and rest_af(rest, victim) is not True:
-            ok, msg = await toggle_af(rest, victim, CHARACTERS[victim], on=True)
-            out.append(f'{CHARACTERS[victim]["name"]}:resume:{msg}')
-            await asyncio.sleep(2)
-        return out
-
-    # Alive but out of zone. Travel + toggle-AF under one paused slot, then restore.
+        return await _ensure_dead(rest, cid, cfg, cid_list, target_zone, out)
     if st.get('zone') != target_zone:
-        # SAFETY (2026-08-05): a char sheltered in the safe city after being
-        # rotated OUT is idle BY DESIGN — do NOT drag it back to the hunting
-        # zone. rotate_slots brings it back when its turn comes up.
         if cid in _sheltered:
             out.append(f'{cfg["name"]}:sheltered (safe zone, rotation governs)')
             return out
         victim = _free_slot_candidate(rest, cid_list, cid)
-        if victim is not None:
-            ok, msg = await toggle_af(rest, victim, CHARACTERS[victim], on=False)
-            out.append(f'{CHARACTERS[victim]["name"]}:pause:{msg}')
-            await asyncio.sleep(2)
-        ok, msg = await travel_to_zone(rest, cid, cfg, target_zone)
-        out.append(f'{cfg["name"]}:travel:{msg}')
-        await asyncio.sleep(2)
-        # toggle AF on while the slot is still free
-        if rest_af(rest, cid) is not True:
-            ok, msg = await toggle_af(rest, cid, cfg, on=True)
-            out.append(f'{cfg["name"]}:af:{msg}')
-            await asyncio.sleep(2)
-        if victim is not None and rest_af(rest, victim) is not True:
-            ok, msg = await toggle_af(rest, victim, CHARACTERS[victim], on=True)
-            out.append(f'{CHARACTERS[victim]["name"]}:resume:{msg}')
-            await asyncio.sleep(2)
+        _, pause_msg = await _pause_and_resume(rest, victim)
+        if pause_msg:
+            out.append(pause_msg)
+        out.extend(await _travel_and_af_on(rest, cid, cfg, target_zone))
+        resume_msg = await _resume_victim(rest, victim)
+        if resume_msg:
+            out.append(resume_msg)
         return out
-
-    # Alive, in zone, but AF off — toggle ON only if a farm slot is free
-    # (fewer than 2 other chars farming). If both slots are held, this char is
-    # rotation-idle — leave it for rotate_slots to swap fairly rather than
-    # hammering a toggle the server will reject (2-farmer cap).
-    if rest_af(rest, cid) is not True:
-        others_farming = sum(1 for x in cid_list if x != cid and rest_af(rest, x) is True)
-        if others_farming >= 2:
-            # Rotation-idle: both farm slots are held. SAFETY (2026-08-05): do
-            # NOT leave this char standing in the hunting zone — it's monster
-            # bait (HermesHeal death pattern). Shelter it in the safe city so
-            # it rests safely while it waits for its rotation turn. rotate_slots
-            # will travel it back + resume farming when the slot frees.
-            if cid not in _sheltered and st.get('zone') != SAFE_ZONE:
-                try:
-                    ok_t, msg_t = await travel_to_zone(rest, cid, cfg, SAFE_ZONE)
-                    if ok_t:
-                        _sheltered[cid] = time.time()
-                    out.append(f'{cfg["name"]}:af-wait-sheltered:{msg_t}')
-                except Exception as e:
-                    out.append(f'{cfg["name"]}:af-wait-shelter-fail:{e}')
-            else:
-                out.append(f'{cfg["name"]}:af-wait (2 slots held, rotation governs)')
-            return out
-        if time.time() - _last_attempt[cid] < (2 ** _fail[cid]) * 10:
-            st2 = rest_state(rest, cid)
-            out.append(f'{cfg["name"]}:af-backoff (hp={st2.get("hp") if st2 else "?"})')
-            return out
-        _last_attempt[cid] = time.time()
-        ok, msg = await toggle_af(rest, cid, cfg, on=True)
-        if ok and 'OFF' in msg:
-            _fail[cid] += 1
-        else:
-            _fail[cid] = 0
-            out.append(f'{cfg["name"]}:af:{msg}')
-    return out
+    return await _ensure_af_off_in_zone(rest, cid, cfg, cid_list, st, out)
 
 
 async def ensure_all_farming(rest, cid_list):
@@ -713,6 +710,24 @@ async def progression_pass(rest, cid_list):
     return out
 
 
+async def _refresh_sweep(r, cid_list):
+    """One main-loop refresh pass over all chars (extracted from main)."""
+    changed = []
+    for cid in cid_list:
+        st = rest_state(r, cid)
+        if st is None:
+            continue
+        target = CHAR_ZONE.get(cid, PARTY_ZONE)
+        if (st.get('hp') or 0) <= 0 or st.get('zone') != target or rest_af(r, cid) is not True:
+            lines = await ensure_char_working(r, cid, cid_list, target)
+            changed.extend(lines)
+        if (st.get('hp') or 0) > 0 and rest_af(r, cid) is True:
+            _fail[cid] = 0
+            _farmer_started.setdefault(cid, time.time())
+        await asyncio.sleep(1)
+    return changed
+
+
 async def main():
     global _last_rotation, _stop_event
     _stop_event = asyncio.Event()
@@ -759,21 +774,7 @@ async def main():
                 pass
             snap = snapshot(r)
             record_gold(snap)
-            changed = []
-            # Refresh every char toward alive+in-zone+farming.
-            for cid in cid_list:
-                st = rest_state(r, cid)
-                if st is None:
-                    continue
-                target = CHAR_ZONE.get(cid, PARTY_ZONE)
-                if (st.get('hp') or 0) <= 0 or st.get('zone') != target or rest_af(r, cid) is not True:
-                    lines = await ensure_char_working(r, cid, cid_list, target)
-                    changed.extend(lines)
-                # reset backoff on healthy chars
-                if (st.get('hp') or 0) > 0 and rest_af(r, cid) is True:
-                    _fail[cid] = 0
-                    _farmer_started.setdefault(cid, time.time())
-                await asyncio.sleep(1)
+            changed = await _refresh_sweep(r, cid_list)
             # PROGRESSION PASS (2026-08-05): the permanent farmer (BuffBot)
             # never gets a WS connect, so its connect-path progression
             # (auto-equip/train/talisman/quests) never runs. Briefly connect
