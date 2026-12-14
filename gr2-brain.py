@@ -379,137 +379,94 @@ def _gear_checks(state, chars):
         _gear_armor_suggestion(state, c, cls, lv, equipped, name)
 
 
-def _warehouse_pooling(state, chars):
-    # 2b. WAREHOUSE & GOLD POOLING
-    # ─────────────────────────────────────────────────
-    state.log("")
-    state.log("═" * 50)
-    state.log("GOLD & SHOP")
-    state.log("─" * 50)
+def _shop_buy_equip(state, cid, shop_id, item_id, match, equipped_prefix="Equipped"):
+    """Buy one shop item, reload bag, equip first match. Returns True if equipped."""
+    try:
+        result = api_post(f'/api/shop/{shop_id}/buy',
+            {"characterId": cid, "itemId": item_id, "quantity": 1},
+            state.token)
+        state.log(f"     \u2192 {json.dumps(result)}")
+        inv = api_get(f'/api/inventory/{cid}', state.token)
+        for item in inv.get('bag', []):
+            if match(item):
+                equip_result = api_post(f'/api/inventory/{cid}/equip',
+                    {"inventoryId": item['id']}, state.token)
+                state.log(f"     \u2192 {equipped_prefix}: {equip_result.get('status', 'failed')}")
+                return True
+    except urllib.request.HTTPError as e:
+        body = e.read().decode()[:200]
+        state.log(f"     \u2192 FAILED: {e.code} {body}")
+    return False
 
-    # Check if any character is in a city (can access warehouse)
+
+def _warehouse_header(state, chars):
     in_city = [c for c in chars if state.zones.get(c['currentZoneId'], {}).get('type') == 'city']
     if in_city:
         city_names = [f"{c['name']} ({state.get_zone_name(c['currentZoneId'])})" for c in in_city]
-        state.log(f"  🏛️ Warehouse available: {', '.join(city_names)} can deposit/withdraw")
+        state.log(f"  \U0001f3db\ufe0f Warehouse available: {', '.join(city_names)} can deposit/withdraw")
         state.log("     Pool gold from all chars to buy gear for anyone")
     else:
-        state.log("  🏛️ No characters in city — warehouse inaccessible")
+        state.log("  \U0001f3db\ufe0f No characters in city \u2014 warehouse inaccessible")
         state.log("     Travel to a city to pool gold via warehouse")
-
-    state.log(f"  💰 Total across chars: {state.total_gold:,}g")
+    state.log(f"  \U0001f4b0 Total across chars: {state.total_gold:,}g")
     for c in chars:
-        cname = c['name']
-        cgold = c.get('gold', 0)
-        state.log(f"     {cname}: {cgold:,}g")
+        state.log(f"     {c['name']}: {c.get('gold', 0):,}g")
 
-    # Auto-buy Oak Staff if any wizard has enough personal gold
+
+def _warehouse_staff_buys(state, chars):
     wizards = [c for c in chars if c.get('class') == 'wizard']
     for wiz in wizards:
-        wpn_stats = wiz.get('_weapon_stats', {})
-        current_matk = wpn_stats.get('m_atk', 0)
+        current_matk = wiz.get('_weapon_stats', {}).get('m_atk', 0)
         cid = wiz['id']
         cname = wiz['name']
         wiz_gold = wiz.get('gold', 0)
-
         if current_matk < 32 and wiz_gold >= 137659:
-            state.log(f"\n  🛒 Buying Oak Staff (M.Atk 32, 137,659g) for {cname}")
-            try:
-                result = api_post(f'/api/shop/{BEST_STAFF_SHOP}/buy',
-                    {"characterId": cid, "itemId": STAFF_ITEM_IDS['oak'], "quantity": 1},
-                    state.token)
-                state.log(f"     → {json.dumps(result)}")
-                inv = api_get(f'/api/inventory/{cid}', state.token)
-                for item in inv.get('bag', []):
-                    if 'oak staff' in item.get('itemName', '').lower():
-                        equip_result = api_post(f'/api/inventory/{cid}/equip',
-                            {"inventoryId": item['id']}, state.token)
-                        state.log(f"     → Equipped: {equip_result.get('status', 'failed')}")
-                        break
-            except urllib.request.HTTPError as e:
-                body = e.read().decode()[:200]
-                state.log(f"     → FAILED: {e.code} {body}")
-
+            state.log(f"\n  \U0001f6d2 Buying Oak Staff (M.Atk 32, 137,659g) for {cname}")
+            _shop_buy_equip(state, cid, BEST_STAFF_SHOP, STAFF_ITEM_IDS['oak'],
+                            lambda it: 'oak staff' in it.get('itemName', '').lower())
         if current_matk < 55 and wiz_gold >= 275318:
-            state.log(f"\n  🛒 Buying Arcane Staff (M.Atk 55, 275,318g) for {cname}")
-            try:
-                result = api_post(f'/api/shop/{BEST_ARCANE_SHOP}/buy',
-                    {"characterId": cid, "itemId": STAFF_ITEM_IDS['arcane'], "quantity": 1},
-                    state.token)
-                state.log(f"     → {json.dumps(result)}")
-                inv = api_get(f'/api/inventory/{cid}', state.token)
-                for item in inv.get('bag', []):
-                    if 'arcane staff' in item.get('itemName', '').lower():
-                        equip_result = api_post(f'/api/inventory/{cid}/equip',
-                            {"inventoryId": item['id']}, state.token)
-                        state.log(f"     → Equipped: {equip_result.get('status', 'failed')}")
-                        break
-            except urllib.request.HTTPError as e:
-                body = e.read().decode()[:200]
-                state.log(f"     → FAILED: {e.code} {body}")
+            state.log(f"\n  \U0001f6d2 Buying Arcane Staff (M.Atk 55, 275,318g) for {cname}")
+            _shop_buy_equip(state, cid, BEST_ARCANE_SHOP, STAFF_ITEM_IDS['arcane'],
+                            lambda it: 'arcane staff' in it.get('itemName', '').lower())
 
-    # Auto-buy accessories for characters with enough gold
+
+def _warehouse_accessory_buys(state, chars):
+    ring_shop = 10   # 19,034g
+    amulet_shop = 10 # 18,072g
     for c in chars:
         cid = c['id']
         cname = c['name']
         cgold = c.get('gold', 0)
         equipped = c.get('_equipped', {})
         bag = c.get('_inv', {}).get('bag', [])
-
-        # Count rings in bag and equipped
         bag_ring_count = sum(1 for i in bag if 'ring' in i.get('itemName', '').lower())
         has_ring1 = bool(equipped.get('ring1'))
         has_ring2 = bool(equipped.get('ring2'))
         has_amulet = bool(equipped.get('amulet'))
-
-        # Cheapest shops for accessories
-        RING_SHOP = 10   # 19,034g
-        AMULET_SHOP = 10 # 18,072g
-
-        # Buy Silver Ring if one slot empty and affordable
-        if not has_ring1 or not has_ring2:
-            if cgold >= 19034 and bag_ring_count == 0:
-                state.log(f"  🛒 Buying Silver Ring (+3 M.Atk/P.Atk, {19034:,}g) for {cname}")
-                try:
-                    result = api_post(f'/api/shop/{RING_SHOP}/buy',
-                        {"characterId": cid, "itemId": ACCESSORY_ITEM_IDS['silver_ring'], "quantity": 1},
-                        state.token)
-                    state.log(f"     → {json.dumps(result)}")
-                    # Reload inventory and equip
-                    inv = api_get(f'/api/inventory/{cid}', state.token)
-                    target_slot = 'ring1' if not has_ring1 else 'ring2'
-                    for item in inv.get('bag', []):
-                        if ACCESSORY_ITEM_IDS['silver_ring'] == item.get('itemId'):
-                            equipr = api_post(f'/api/inventory/{cid}/equip',
-                                {"inventoryId": item['id']}, state.token)
-                            state.log(f"     → Equipped to {target_slot}: {equipr.get('status', 'failed')}")
-                            break
-                except urllib.request.HTTPError as e:
-                    body = e.read().decode()[:200]
-                    state.log(f"     → FAILED: {e.code} {body}")
-
-        # Buy Silver Amulet if slot empty and affordable
+        if (not has_ring1 or not has_ring2) and cgold >= 19034 and bag_ring_count == 0:
+            state.log(f"  \U0001f6d2 Buying Silver Ring (+3 M.Atk/P.Atk, {19034:,}g) for {cname}")
+            target_slot = 'ring1' if not has_ring1 else 'ring2'
+            ring_id = ACCESSORY_ITEM_IDS['silver_ring']
+            _shop_buy_equip(state, cid, ring_shop, ring_id,
+                            lambda it, rid=ring_id: rid == it.get('itemId'),
+                            equipped_prefix=f"Equipped to {target_slot}")
         if not has_amulet and cgold >= 18072:
             bag_amulet_count = sum(1 for i in bag if 'amulet' in i.get('itemName', '').lower())
             if bag_amulet_count == 0:
-                state.log(f"  🛒 Buying Silver Amulet (+3 M.Def/P.Def, {18072:,}g) for {cname}")
-                try:
-                    result = api_post(f'/api/shop/{AMULET_SHOP}/buy',
-                        {"characterId": cid, "itemId": ACCESSORY_ITEM_IDS['silver_amulet'], "quantity": 1},
-                        state.token)
-                    state.log(f"     → {json.dumps(result)}")
-                    inv = api_get(f'/api/inventory/{cid}', state.token)
-                    for item in inv.get('bag', []):
-                        if ACCESSORY_ITEM_IDS['silver_amulet'] == item.get('itemId'):
-                            equipr = api_post(f'/api/inventory/{cid}/equip',
-                                {"inventoryId": item['id']}, state.token)
-                            state.log(f"     → Equipped: {equipr.get('status', 'failed')}")
-                            break
-                except urllib.request.HTTPError as e:
-                    body = e.read().decode()[:200]
-                    state.log(f"     → FAILED: {e.code} {body}")
+                state.log(f"  \U0001f6d2 Buying Silver Amulet (+3 M.Def/P.Def, {18072:,}g) for {cname}")
+                amulet_id = ACCESSORY_ITEM_IDS['silver_amulet']
+                _shop_buy_equip(state, cid, amulet_shop, amulet_id,
+                                lambda it, aid=amulet_id: aid == it.get('itemId'))
 
-    # ─────────────────────────────────────────────────
+
+def _warehouse_pooling(state, chars):
+    state.log("")
+    state.log("\u2550" * 50)
+    state.log("GOLD & SHOP")
+    state.log("\u2500" * 50)
+    _warehouse_header(state, chars)
+    _warehouse_staff_buys(state, chars)
+    _warehouse_accessory_buys(state, chars)
 
 
 def _auction_house(state, chars):
