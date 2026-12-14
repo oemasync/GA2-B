@@ -1,8 +1,9 @@
 """Module ga_character — extracted from grimeage_agent.py (behavior-preserving split)."""
 import asyncio
 import json
-import urllib.request as urllib
 import time
+import urllib.error
+import urllib.request
 import websockets
 from ga_config import BASE, GEAR_SLOTS, JUNK_TYPES, VENDOR_TRASH_KEYWORDS, WS_BASE
 from ga_world import WorldData
@@ -190,7 +191,6 @@ class CharacterAgent:
                 pass  # Token refresh failed - caller forces full login (see ensure_token)
         # Refresh if we have a refresh_token (token missing or near expiry)
         try:
-            import urllib.request, urllib.error, json
             refresh_req = urllib.request.Request(
                 f'{BASE}/api/auth/refresh',
                 data=json.dumps({'refreshToken': self.rest.refresh_token}).encode(),
@@ -217,7 +217,6 @@ class CharacterAgent:
     
     def _stdb_push(self, reducer, args):
         """Push events to SpacetimeDB via HTTP API. Non-blocking fire-and-forget."""
-        import urllib.request
         host = self._STDB_HOST or '127.0.0.1'
         db = self._STDB_DB or 'grimeage2-dashboard'
         url = f'http://{host}:3001/v1/database/{db}/call/{reducer}'
@@ -405,6 +404,41 @@ class CharacterAgent:
         self._zone_travel_blacklist.clear()
         self._travel_sent_at = 0
 
+    def _handle_combat_lifecycle(self, msg_type, payload):
+        """combat:start -> heal_applied segment of _handle_message."""
+        if msg_type == 'combat:start':
+            if getattr(self, '_emergency_rest_until', 0) <= time.time():
+                self.is_in_combat = True
+                self.is_resting = False
+                self.combat_state = 'FIGHTING'
+            return True
+        if msg_type == MSG_COMBAT_ATTACK:
+            self._handle_attack(payload)
+            self._maybe_record_cast_on_attack(payload)
+            return True
+        if msg_type == 'combat:heal_applied':
+            self._handle_heal(payload)
+            # Healing skill completed — measure cast time
+            if (self._pending_skill_sid and self._pending_skill_time > 0
+                    and payload.get('casterId') == self.char_id):
+                self._record_cast_completion()
+            return True
+        if msg_type == 'combat:monster_died':
+            self._handle_monster_died(payload)
+            return True
+        if msg_type == 'combat:monster_update':
+            self._handle_monster_update(payload)
+            return True
+        if msg_type == 'combat:rewards':
+            self._handle_rewards(payload)
+            return True
+        if msg_type == 'combat:player_died':
+            self._handle_player_died(payload)
+            return True
+        if self._handle_session_restore(msg_type, payload):
+            return True
+        return False
+
     def _handle_message(self, data: dict):
         msg_type = data.get('type', '')
         payload = data.get('payload', {})
@@ -418,29 +452,7 @@ class CharacterAgent:
             self._handle_level_up(payload)
         elif msg_type == 'player:loot':
             self._handle_loot(payload)
-        elif msg_type == 'combat:start':
-            if getattr(self, '_emergency_rest_until', 0) <= time.time():
-                self.is_in_combat = True
-                self.is_resting = False
-                self.combat_state = 'FIGHTING'
-        elif msg_type == MSG_COMBAT_ATTACK:
-            self._handle_attack(payload)
-            self._maybe_record_cast_on_attack(payload)
-        elif msg_type == 'combat:heal_applied':
-            self._handle_heal(payload)
-            # Healing skill completed — measure cast time
-            if (self._pending_skill_sid and self._pending_skill_time > 0
-                    and payload.get('casterId') == self.char_id):
-                self._record_cast_completion()
-        elif msg_type == 'combat:monster_died':
-            self._handle_monster_died(payload)
-        elif msg_type == 'combat:monster_update':
-            self._handle_monster_update(payload)
-        elif msg_type == 'combat:rewards':
-            self._handle_rewards(payload)
-        elif msg_type == 'combat:player_died':
-            self._handle_player_died(payload)
-        elif self._handle_session_restore(msg_type, payload):
+        elif self._handle_combat_lifecycle(msg_type, payload):
             pass
         elif msg_type == 'combat:rest_start':
             self.is_resting = True
@@ -509,9 +521,9 @@ class CharacterAgent:
             if skill_id and cd_sec > 0:
                 self.skill_cooldowns[skill_id] = time.time() + cd_sec
             # Measure actual cast time from this event
-            if self._pending_skill_sid and self._pending_skill_time > 0:
-                if not skill_id or skill_id == self._pending_skill_sid:
-                    self._record_cast_completion()
+            if (self._pending_skill_sid and self._pending_skill_time > 0
+                    and (not skill_id or skill_id == self._pending_skill_sid)):
+                self._record_cast_completion()
             # Push skill event to SpacetimeDB
             if skill_id:
                 sname = self._skill_name(skill_id)
@@ -775,6 +787,36 @@ class CharacterAgent:
         self.analytics.track_loot(self.char_id, item_name, rarity)
 
     
+    def _attribute_attack_damage(self, now):
+        """Pick the skill an attack's damage belongs to (pending vs last)."""
+        skill_sid = self._pending_skill_sid
+        if skill_sid and self._last_skill_sid:
+            sent_ago = now - self._pending_skill_time if self._pending_skill_time > 0 else 999
+            last_age = now - self._last_skill_clear_time if self._last_skill_clear_time > 0 else 999
+            if last_age < 5.0:
+                skill_info = next((s for s in self.skills if s.get('id') == skill_sid), None)
+                min_cast_to_attrib = 0.5  # default 500ms minimum
+                if skill_info:
+                    min_cast_to_attrib = skill_info.get('castTimeMs', 2000) / 1000.0 * 0.8
+                if sent_ago < min_cast_to_attrib:
+                    # Pending skill is too young — damage belongs to last skill
+                    skill_sid = self._last_skill_sid
+        if not skill_sid and self._last_skill_sid and now - self._last_skill_clear_time < 5.0:
+            skill_sid = self._last_skill_sid
+        return skill_sid
+
+    def _record_attack_damage(self, payload, dmg, dmg_type, skill_sid):
+        sid = skill_sid
+        if sid not in self._skill_damage_log:
+            self._skill_damage_log[sid] = {'casts': 0, 'total_dmg': 0, 'name': '?'}
+        self._skill_damage_log[sid]['total_dmg'] += dmg
+        # DIAGNOSTIC (Tick 56): first 10 skill-attributed hits only.
+        diag = getattr(self, '_dmg_diag_count', 0)
+        if diag < 10:
+            self._dmg_diag_count = diag + 1
+            sname = self._skill_name(skill_sid)
+            self.analytics.log(f"[DIAG] dmg={dmg} type={dmg_type} skill={sname}({skill_sid}) target={payload.get('targetName','?')} from={'_pending' if self._pending_skill_sid else '_last'}")
+
     def _handle_attack(self, payload=None):
         if payload.get('attackerId') == self.char_id:
             dmg = payload.get('damage', 0)
@@ -785,57 +827,15 @@ class CharacterAgent:
             # Also check _last_skill_sid (persistent copy) for 5000ms after clear,
             # because fighter skills fire casting_complete BEFORE combat:attack arrives,
             # clearing _pending_skill_sid and losing the attribution window.
-            # ⚠️ Tick 76 fix: When BOTH _pending_skill_sid and _last_skill_sid are set,
-            # the damage may belong to _last_skill_sid (previous skill) if the pending
-            # skill was sent too recently for its damage to have arrived. This happens
-            # when wizard spell A's physical damage arrives AFTER spell B is already sent
-            # (spell A's proxy-cleared _pending_skill_sid was already overwritten by B).
-            # Check: if _last_skill_clear_time is recent AND the pending skill hasn't
-            # been pending long enough for its damage to arrive (<80% of cast time),
-            # use _last_skill_sid instead of _pending_skill_sid.
-            now = time.time()
-            skill_sid = self._pending_skill_sid
-            if skill_sid and self._last_skill_sid:
-                # Both pending and last are set. Check if pending was sent recently
-                # (damage likely belongs to last, not pending).
-                sent_ago = now - self._pending_skill_time if self._pending_skill_time > 0 else 999
-                last_age = now - self._last_skill_clear_time if self._last_skill_clear_time > 0 else 999
-                # If last_skill was cleared within the last 5s AND pending is very young
-                # (<80% of typical cast time for the pending skill) OR last is much newer
-                # than pending (last cleared <1s ago but pending sent >1.5s ago),
-                # attribute to last_skill instead.
-                if last_age < 5.0:
-                    skill_info = next((s for s in self.skills if s.get('id') == skill_sid), None)
-                    min_cast_to_attrib = 0.5  # default 500ms minimum
-                    if skill_info:
-                        min_cast_to_attrib = skill_info.get('castTimeMs', 2000) / 1000.0 * 0.8
-                    if sent_ago < min_cast_to_attrib:
-                        # Pending skill is too young — damage belongs to last skill
-                        skill_sid = self._last_skill_sid
-            if not skill_sid and self._last_skill_sid:
-                # Within 5000ms of clear? Use persistent copy.
-                if now - self._last_skill_clear_time < 5.0:
-                    skill_sid = self._last_skill_sid
+            # Tick 76 fix: when BOTH pending and last are set and pending was sent
+            # too recently (<80% of its cast time), damage belongs to last skill.
+            skill_sid = self._attribute_attack_damage(time.time())
             if dmg > 0 and skill_sid:
-                sid = skill_sid
-                if sid not in self._skill_damage_log:
-                    self._skill_damage_log[sid] = {'casts': 0, 'total_dmg': 0, 'name': '?'}
-                self._skill_damage_log[sid]['total_dmg'] += dmg
-                # ⚠️ DIAGNOSTIC: Log combat:attack with damage during pending skill.
-                # Tick 56 found that ALL use_skill produces 0 dmg. This log captures
-                # what damage arrives during the pending window to determine if skills
-                # produce damage through a different event path or with different keys.
-                # Remove after root cause found (Tick 57+).
-                diag = getattr(self, '_dmg_diag_count', 0)
-                if diag < 10:
-                    self._dmg_diag_count = diag + 1
-                    sname = self._skill_name(skill_sid)
-                    self.analytics.log(f"[DIAG] dmg={dmg} type={dmg_type} skill={sname}({skill_sid}) target={payload.get('targetName','?')} from={'_pending' if self._pending_skill_sid else '_last'}")
+                self._record_attack_damage(payload, dmg, dmg_type, skill_sid)
             if dmg > 0:
                 self._stdb_push('record_combat_event', [self.char_id, self.name, 'damage', int(dmg), payload.get('targetName', '')])
         self._handle_monster_update(payload)
 
-    
     def _handle_heal(self, payload=None):
         if payload.get('casterId') == self.char_id:
             amt = payload.get('amount', 0)
@@ -927,6 +927,35 @@ class CharacterAgent:
             if cid:
                 self.party_members[cid] = self._member_snapshot(m)
 
+    def _party_member_event(self, msg_type, payload):
+        """member_joined / member_left / member_stats / member_zone updates."""
+        cid = payload.get('characterId')
+        if msg_type == 'party:member_joined':
+            if cid:
+                self.party_members[cid] = {
+                    'name': payload.get('name'),
+                    'hp': payload.get('hp', 0),
+                    'maxHp': payload.get('maxHp', 1),
+                    'zone': payload.get('zoneId'),
+                    'online': True,
+                }
+            # If this character joined, signal the event
+            if cid == self.char_id:
+                self.party_joined.set()
+                self.is_in_party = True
+        elif msg_type == 'party:member_left':
+            if cid and cid in self.party_members:
+                del self.party_members[cid]
+        elif msg_type == 'party:member_stats':
+            if cid and cid in self.party_members:
+                self.party_members[cid]['hp'] = payload.get('hp', self.party_members[cid].get('hp', 0))
+                self.party_members[cid]['maxHp'] = payload.get('maxHp', self.party_members[cid].get('maxHp', 1))
+                self.party_members[cid]['mp'] = payload.get('mp', self.party_members[cid].get('mp', 0))
+                self.party_members[cid]['maxMp'] = payload.get('maxMp', self.party_members[cid].get('maxMp', 1))
+        elif msg_type == 'party:member_zone':
+            if cid and cid in self.party_members:
+                self.party_members[cid]['zone'] = payload.get('zoneId')
+
     def _handle_party_event(self, msg_type=None, payload=None):
         """Handle party-related WS events."""
         if msg_type == 'party:invite_received':
@@ -948,35 +977,8 @@ class CharacterAgent:
             self.is_in_party = True
             self._party_members_from_payload(payload)
             self.party_joined.set()
-        elif msg_type == 'party:member_joined':
-            cid = payload.get('characterId')
-            if cid:
-                self.party_members[cid] = {
-                    'name': payload.get('name'),
-                    'hp': payload.get('hp', 0),
-                    'maxHp': payload.get('maxHp', 1),
-                    'zone': payload.get('zoneId'),
-                    'online': True,
-                }
-            # If this character joined, signal the event
-            if payload.get('characterId') == self.char_id:
-                self.party_joined.set()
-                self.is_in_party = True
-        elif msg_type == 'party:member_left':
-            cid = payload.get('characterId')
-            if cid and cid in self.party_members:
-                del self.party_members[cid]
-        elif msg_type == 'party:member_stats':
-            cid = payload.get('characterId')
-            if cid and cid in self.party_members:
-                self.party_members[cid]['hp'] = payload.get('hp', self.party_members[cid].get('hp', 0))
-                self.party_members[cid]['maxHp'] = payload.get('maxHp', self.party_members[cid].get('maxHp', 1))
-                self.party_members[cid]['mp'] = payload.get('mp', self.party_members[cid].get('mp', 0))
-                self.party_members[cid]['maxMp'] = payload.get('maxMp', self.party_members[cid].get('maxMp', 1))
-        elif msg_type == 'party:member_zone':
-            cid = payload.get('characterId')
-            if cid and cid in self.party_members:
-                self.party_members[cid]['zone'] = payload.get('zoneId')
+        elif msg_type.startswith('party:member_'):
+            self._party_member_event(msg_type, payload)
         elif msg_type == 'party:disbanded':
             self.is_in_party = False
             self.party_id = None
@@ -3260,6 +3262,46 @@ class CharacterAgent:
             # caches the order for the lifetime of the skill config.
             self.auto_config.sort(key=lambda c: self._skill_efficiency(c), reverse=True)
 
+    def _skill_gate_by_weapon(self, c, current_weapon):
+        """Return True when the rotation entry stays, else its removal tuple."""
+        sid = c.get('skillId')
+        if not sid:
+            return True
+        skill_info = next((s for s in self.skills if s.get('id') == sid), None)
+        if not skill_info or skill_info.get('isPassive'):
+            return True
+        req = skill_info.get('requiredWeapons', [])
+        if not req or self._check_weapon_requirement(req, current_weapon):
+            return True
+        return (c, req, current_weapon)
+
+    def _log_filtered_skills(self, removed, kept, current_weapon):
+        parts = []
+        for c, req, _ in removed[:5]:
+            sname = next((s.get("name", "?") for s in self.skills if s.get("id") == c.get("skillId")), "?")
+            parts.append(f'{sname} (needs {"/".join(req)})')
+        names = ', '.join(parts)
+        self.analytics.log(f'[{self.name}] Filtered {len(removed)} skills: {names} — current weapon: {current_weapon}')
+        # Check if the best remaining skill is much worse than a gated one
+        best_gated = None
+        best_gated_power = 0
+        for c, req, _ in removed:
+            info = next((s for s in self.skills if s.get('id') == c.get('skillId')), None)
+            if info:
+                pwr = info.get('power', 0)
+                if pwr > best_gated_power:
+                    best_gated_power = pwr
+                    best_gated = info.get('name', '?')
+        if best_gated and best_gated_power > 0:
+            # Find current best skill power
+            current_best = 0
+            for c in kept:
+                info = next((s for s in self.skills if s.get('id') == c.get('skillId')), None)
+                if info:
+                    current_best = max(current_best, info.get('power', 0))
+            if best_gated_power > current_best * 1.2:  # 20%+ better
+                self.analytics.log(f'[{self.name}] ⚠️ RECOMMENDATION: equip a weapon that enables "{best_gated}" (power {best_gated_power}) — would increase skill DPS significantly!')
+
     def _filter_skills_by_weapon(self):
         """Remove skills from rotation that can't be used with current weapon.
         Checks the weapon requirement of each skill against equipped main_hand/off_hand.
@@ -3271,58 +3313,18 @@ class CharacterAgent:
         if not current_weapon:
             return  # Can't filter without weapon data
 
-        # Check each skill — skip passives (always usable) and filter by weapon
         kept = []
         removed = []
         for c in self.auto_config:
-            sid = c.get('skillId')
-            if not sid:
-                kept.append(c)
-                continue
-            skill_info = next((s for s in self.skills if s.get('id') == sid), None)
-            if not skill_info:
-                kept.append(c)
-                continue
-            if skill_info.get('isPassive'):
-                kept.append(c)
-                continue
-            req = skill_info.get('requiredWeapons', [])
-            if not req:
-                kept.append(c)
-                continue
-            # Check if current weapon satisfies requirement
-            if self._check_weapon_requirement(req, current_weapon):
+            verdict = self._skill_gate_by_weapon(c, current_weapon)
+            if verdict is True:
                 kept.append(c)
             else:
-                removed.append((c, req, current_weapon))
+                removed.append(verdict)
 
         self.auto_config = kept
         if removed:
-            parts = []
-            for c, req, _ in removed[:5]:
-                sname = next((s.get("name","?") for s in self.skills if s.get("id")==c.get("skillId")), "?")
-                parts.append(f'{sname} (needs {"/".join(req)})')
-            names = ', '.join(parts)
-            self.analytics.log(f'[{self.name}] Filtered {len(removed)} skills: {names} — current weapon: {current_weapon}')
-            # Check if the best remaining skill is much worse than a gated one
-            best_gated = None
-            best_gated_power = 0
-            for c, req, _ in removed:
-                info = next((s for s in self.skills if s.get('id') == c.get('skillId')), None)
-                if info:
-                    pwr = info.get('power', 0)
-                    if pwr > best_gated_power:
-                        best_gated_power = pwr
-                        best_gated = info.get('name', '?')
-            if best_gated and best_gated_power > 0:
-                # Find current best skill power
-                current_best = 0
-                for c in kept:
-                    info = next((s for s in self.skills if s.get('id') == c.get('skillId')), None)
-                    if info:
-                        current_best = max(current_best, info.get('power', 0))
-                if best_gated_power > current_best * 1.2:  # 20%+ better
-                    self.analytics.log(f'[{self.name}] ⚠️ RECOMMENDATION: equip a weapon that enables "{best_gated}" (power {best_gated_power}) — would increase skill DPS significantly!')
+            self._log_filtered_skills(removed, kept, current_weapon)
 
     
     def equip_item(self, inventory_id=None):
