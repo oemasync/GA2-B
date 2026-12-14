@@ -3707,92 +3707,88 @@ class CharacterAgent:
             self.analytics.log(f"[{self.name}] auto-buy weapon failed: {e}")
             return 0
 
+    def _craft_weapon_target(self, target_name):
+        """Recipe dict for target weapon, or None if already equipped/absent."""
+        self.fetch_inventory()
+        for it in self.equipped_gear or []:
+            if it.get('itemName') == target_name:
+                return None
+        recipes = self.rest.get('/api/crafting/recipes') or []
+        return next((x for x in recipes
+                     if (x.get('resultItemName') or '') == target_name), None)
+
+    def _craft_buy_missing_ingredients(self, target, target_name):
+        """Buy missing shop-buyable ingredients. True when craft can proceed."""
+        bag_counts = {}
+        for b in self.inventory or []:
+            nm = b.get('itemName')
+            bag_counts[nm] = bag_counts.get(nm, 0) + (b.get('quantity') or 1)
+        need = [(ing.get('itemName'), ing.get('quantity') or 0, ing.get('itemId'))
+                for ing in target.get('ingredients') or []]
+        shop_inv = self.fetch_shop_inventory(8) or []
+        shop_prices = {it.get('itemName'): (it.get('buyPrice') or 0, it.get('itemId'))
+                       for it in shop_inv}
+        total_cost = target.get('goldCost') or 0
+        for nm, qty, _ in need:
+            have = bag_counts.get(nm, 0)
+            missing = qty - have
+            if missing <= 0:
+                continue
+            if nm in shop_prices:
+                price, item_id = shop_prices[nm]
+                total_cost += price * missing
+                if (self.gold or 0) < total_cost:
+                    return False
+                res = self.rest.post('/api/shop/8/buy', {
+                    'characterId': self.char_id,
+                    'itemId': item_id,
+                    'quantity': missing})
+                if not (isinstance(res, dict) and res.get('status') == 'ok'):
+                    self.analytics.log(f"[{self.name}] buy {nm} x{missing}: {res}")
+                    return False
+                self.gold = max(0, (self.gold or 0) - price * missing)
+            else:
+                # Not buyable and not in bag — unreachable right now.
+                self.analytics.log(f"[{self.name}] craft {target_name}: missing {nm} x{missing} (not buyable)")
+                return False
+        return True
+
+    def _craft_weapon_and_equip(self, target, target_name):
+        if (self.gold or 0) < (target.get('goldCost') or 0):
+            return 0
+        res = self.rest.post(PATH_CRAFTING_CRAFT, {
+            'characterId': self.char_id,
+            'recipeId': target.get('id'),
+            'quantity': 1})
+        if not (isinstance(res, dict) and res.get('resultItemName')):
+            self.analytics.log(f"[{self.name}] craft {target_name}: {res}")
+            return 0
+        self.gold = res.get('newGold', self.gold)
+        self.analytics.log(f"[{self.name}] 🔨 Crafted {target_name} ({res.get('newGold')} gold left)")
+        self.fetch_inventory()
+        self._equip_bag_item_by_name(target_name)
+        return 1
+
     def _auto_craft_best_weapon(self, budget_floor=400000):
         """Craft + equip the best reachable weapon for the char's class.
 
-        Discovery (2026-08-05, verified live): Magic Crystal is SHOP-BUYABLE
-        from NPC 8 for 1,081 gold each (the 2026-08-04 buy test returned null
-        only because the char was dead). This unblocks the Mithril-tier craft
-        ladder: Mithril Warhammer (p_atk 82), Mithril Greatsword (105),
-        Crystal-Woven Staff (m_atk 80), Archmage's Staff (110, needs drop-only
-        Stone of Purity x5 — unreachable until drops arrive).
-
-        Strategy: craft the best weapon whose ingredients are obtainable
-        (buy Magic Crystal from shop 8; craft Enchanted Crystal from Dark
-        Crystal via recipe 3 if needed; Magical Dust/Mithril Alloy come from
-        bags/drops). Only when gold exceeds the floor so the farm economy
-        isn't starved. Works REMOTELY from hunting zones (verified craft +
-        buy + equip flow).
+        Magic Crystal is SHOP-BUYABLE from NPC 8 (1,081g each), unblocking the
+        Mithril-tier ladder. Strategy: craft the best weapon whose ingredients
+        are obtainable; only when gold exceeds the floor. Works REMOTELY.
         """
         try:
             if (self.gold or 0) < budget_floor:
                 return 0
-            CASTER = CASTER_CLASSES
-            is_caster = getattr(self, 'char_class', '') in CASTER
-            # Target weapon by class: casters want Crystal-Woven Staff
-            # (m_atk 80 > Arcane 55); physical want Mithril Greatsword
-            # (p_atk 105 > Warhammer 82).
+            is_caster = getattr(self, 'char_class', '') in CASTER_CLASSES
+            # Casters want Crystal-Woven Staff (m_atk 80); physical want
+            # Mithril Greatsword (p_atk 105).
             target_name = 'Crystal-Woven Staff' if is_caster else 'Mithril Greatsword'
-            self.fetch_inventory()
-            # Already have it equipped?
-            for it in self.equipped_gear or []:
-                if it.get('itemName') == target_name:
-                    return 0
-            recipes = self.rest.get('/api/crafting/recipes') or []
-            target = next((x for x in recipes
-                           if (x.get('resultItemName') or '') == target_name), None)
+            target = self._craft_weapon_target(target_name)
             if not target:
                 return 0
-            # Ingredient check: need bag count for each (buyable ones first).
-            bag_counts = {}
-            for b in self.inventory or []:
-                nm = b.get('itemName')
-                bag_counts[nm] = bag_counts.get(nm, 0) + (b.get('quantity') or 1)
-            need = []
-            for ing in target.get('ingredients') or []:
-                need.append((ing.get('itemName'), ing.get('quantity') or 0,
-                             ing.get('itemId')))
-            # Purchase missing buyable ingredients (Magic Crystal from shop 8).
-            shop_inv = self.fetch_shop_inventory(8) or []
-            shop_prices = {it.get('itemName'): (it.get('buyPrice') or 0, it.get('itemId'))
-                           for it in shop_inv}
-            total_cost = target.get('goldCost') or 0
-            for nm, qty, _ in need:
-                have = bag_counts.get(nm, 0)
-                missing = qty - have
-                if missing <= 0:
-                    continue
-                if nm in shop_prices:
-                    price, item_id = shop_prices[nm]
-                    total_cost += price * missing
-                    if (self.gold or 0) < total_cost:
-                        return 0
-                    res = self.rest.post('/api/shop/8/buy', {
-                        'characterId': self.char_id,
-                        'itemId': item_id,
-                        'quantity': missing})
-                    if not (isinstance(res, dict) and res.get('status') == 'ok'):
-                        self.analytics.log(f"[{self.name}] buy {nm} x{missing}: {res}")
-                        return 0
-                    self.gold = max(0, (self.gold or 0) - price * missing)
-                else:
-                    # Not buyable and not in bag — unreachable right now.
-                    self.analytics.log(f"[{self.name}] craft {target_name}: missing {nm} x{missing} (not buyable)")
-                    return 0
-            if (self.gold or 0) < (target.get('goldCost') or 0):
+            if not self._craft_buy_missing_ingredients(target, target_name):
                 return 0
-            res = self.rest.post(PATH_CRAFTING_CRAFT, {
-                'characterId': self.char_id,
-                'recipeId': target.get('id'),
-                'quantity': 1})
-            if not (isinstance(res, dict) and res.get('resultItemName')):
-                self.analytics.log(f"[{self.name}] craft {target_name}: {res}")
-                return 0
-            self.gold = res.get('newGold', self.gold)
-            self.analytics.log(f"[{self.name}] 🔨 Crafted {target_name} ({res.get('newGold')} gold left)")
-            self.fetch_inventory()
-            self._equip_bag_item_by_name(target_name)
-            return 1
+            return self._craft_weapon_and_equip(target, target_name)
         except Exception as e:
             self.analytics.log(f"[{self.name}] auto-craft weapon failed: {e}")
             return 0
