@@ -2614,6 +2614,158 @@ class CharacterAgent:
             return True
         return False
 
+    async def _load_world_map(self):
+        """Cached/REST world map (extracted). Falls back to last good cache."""
+        map_data = self._cached_map
+        if map_data is None or time.time() - getattr(self, '_map_cached_at', 0) > 300:
+            if self.world is not None and self.world.zones:
+                conns = []
+                for za, neighbors in self.world.adjacency.items():
+                    for n in neighbors:
+                        conns.append({'zoneAId': za, 'zoneBId': n.get('target_id')})
+                map_data = {'zones': [
+                    {'id': zid, 'name': zi.name, 'type': zi.zone_type,
+                     'levelRangeMin': zi.level_min, 'levelRangeMax': zi.level_max}
+                    for zid, zi in self.world.zones.items()
+                ], 'connections': conns}
+            else:
+                for _attempt in range(3):
+                    map_data = self.rest.get(PATH_WORLD_MAP)
+                    if isinstance(map_data, dict) and map_data.get('zones'):
+                        break
+                    await asyncio.sleep(1)
+            if isinstance(map_data, dict) and map_data.get('zones'):
+                self._cached_map = map_data
+                self._map_cached_at = time.time()
+            elif self._cached_map is not None:
+                map_data = self._cached_map
+        return map_data
+
+    def _ensure_world(self):
+        """Lazily build WorldData (canonical ga_world) if absent."""
+        if self.world is None:
+            try:
+                self.world = WorldData(self.rest)
+                self.world.load()
+            except Exception as e:
+                self.analytics.log(f"[{self.name}] WorldData init failed ({e})")
+                self.world = None
+        return self.world
+
+    def _zone_candidate_score(self, zid, info, prod_bonus, prefer_current=True):
+        """Score one reachable hunting zone (extracted, deduped x2)."""
+        within_level = info['level_min'] <= self.level <= info['level_max']
+        slightly_above = (self.level > info['level_max'] and
+                          self.level - info['level_max'] <= 5 and prod_bonus > 0)
+        if within_level:
+            score = (self.level - info['level_min']) + (info['level_max'] - self.level)
+            if prefer_current and zid == self.current_zone_id:
+                score -= 200
+            return score - prod_bonus
+        if slightly_above:
+            over_level = self.level - info['level_max']
+            return (50 + over_level * 10) - prod_bonus
+        level_score = abs(self.level - (info['level_min'] + info['level_max']) // 2)
+        return 100 + level_score - prod_bonus
+
+    def _stay_if_valid_current_zone(self, current, now):
+        """Early-exit when current zone is already a usable hunting ground."""
+        if not current or current.get('type') != 'hunting_ground':
+            return False
+        if current['level_min'] <= self.level <= current['level_max']:
+            self._hunting_zone_id = self.current_zone_id
+            self.analytics.log(f"[{self.name}] Already in valid hunting zone {self.current_zone_id} ({current['name']}) — staying put")
+            return True
+        slightly_above = (self.level > current['level_max'] and
+                          self.level - current['level_max'] <= 5)
+        if slightly_above:
+            last_prod = CharacterAgent._global_zone_productivity.get(self.current_zone_id, 0)
+            detail = 'recent activity detected' if (last_prod > 0 and now - last_prod < 300) else 'no recent data, avoiding wasted travel'
+            self._hunting_zone_id = self.current_zone_id
+            self.analytics.log(f"[{self.name}] Staying in slightly-above-zone {self.current_zone_id} ({current['name']}, Lv{current['level_min']}-{current['level_max']}, Lv{self.level}) — {detail}")
+            return True
+        return False
+
+    async def _blacklist_recovery(self, zones_info, reachable_ids, now, candidates):
+        """All reachable zones blacklisted: hub-149 route, town backoff,
+        else clear blacklist and rebuild. Returns (handled, candidates)."""
+        if candidates or not self._zone_travel_blacklist:
+            return False, candidates
+        if self.current_zone_id == 1 and 149 not in self._zone_travel_blacklist:
+            try:
+                self._ensure_world()
+                if self.world and self.world._loaded:
+                    path_to_149 = self.world.find_path(1, 149)
+                    if path_to_149 and len(path_to_149) >= 2:
+                        self.analytics.log(f"[{self.name}] Routing through zone 149 (Gludios) to escape zone 1")
+                        self._hunting_zone_id = 149
+                        self.analytics.log(f"[{self.name}] Traveling to hub 149...")
+                        await self._travel_to_hunting_zone()
+                        self._hunting_zone_id = None
+                        return True, candidates
+            except Exception:
+                pass
+            self._zone_travel_blacklist.add(149)
+        if self.current_zone_id == 1 and getattr(self, '_town_auto_backoff', 0) > time.time():
+            self.analytics.log(f"[{self.name}] Town backoff active ({getattr(self, '_town_auto_backoff', 0) - time.time():.0f}s) — activating auto-farm fallback")
+            if not self.is_autofarming:
+                await self.ws_send(MSG_COMBAT_TOGGLE_AUTOFARM, {})
+                self.is_autofarming = True
+                self.analytics.log(f"[{self.name}] Auto-farm enabled in town — productive until backoff expires")
+            return True, candidates
+        count = len(self._zone_travel_blacklist)
+        self._zone_travel_blacklist.clear()
+        self.analytics.log(f"[{self.name}] Cleared blacklist ({count} zones) — retrying with full zone list")
+        for zid, info in zones_info.items():
+            if info.get('type') == 'hunting_ground' and zid in reachable_ids:
+                last_prod = CharacterAgent._global_zone_productivity.get(zid, 0)
+                prod_bonus = 500 if (last_prod > 0 and now - last_prod < 300) else 0
+                candidates.append((self._zone_candidate_score(zid, info, prod_bonus, prefer_current=False), zid, info['name']))
+        return False, candidates
+
+    async def _fallback_city_or_multihop(self, zones_info, reachable_ids):
+        """No reachable hunting grounds: try reachable city hub, then
+        BFS multi-hop hunting grounds. True when travel was started."""
+        city_candidates = [zid for zid, info in zones_info.items()
+                           if zid not in self._zone_travel_blacklist
+                           and info.get('type') in ('city', 'civilian', 'safe_zone', 'town')
+                           and zid in reachable_ids]
+        if city_candidates:
+            hub_id = city_candidates[0]
+            hub_name = zones_info.get(hub_id, {}).get('name', f'Zone{hub_id}')
+            self.analytics.log(f"[{self.name}] No reachable hunting grounds — traveling to hub zone {hub_id} ({hub_name}) first")
+            self._hunting_zone_id = hub_id
+            self.analytics.log(f"[{self.name}] Traveling to hub {hub_id}...")
+            await self._travel_to_hunting_zone()
+            self._hunting_zone_id = None
+            return True
+        self._ensure_world()
+        if self.world and self.world._loaded:
+            now = time.time()
+            multi_hop_candidates = []
+            for zid, info in zones_info.items():
+                if zid in self._zone_travel_blacklist or info.get('type') != 'hunting_ground':
+                    continue
+                if not (info['level_min'] <= self.level <= info['level_max']):
+                    last_prod = CharacterAgent._global_zone_productivity.get(zid, 0)
+                    prod_active = (last_prod > 0 and now - last_prod < 300)
+                    if not (self.level > info['level_max'] and self.level - info['level_max'] <= 5 and prod_active):
+                        continue
+                path = self.world.find_path(self.current_zone_id, zid)
+                if path and len(path) > 1:
+                    path_len = len(path) - 1
+                    last_prod = CharacterAgent._global_zone_productivity.get(zid, 0)
+                    prod_bonus = 200 if (last_prod > 0 and now - last_prod < 300) else 0
+                    multi_hop_candidates.append(((path_len * 10) - prod_bonus, zid, info['name'], path_len))
+            if multi_hop_candidates:
+                multi_hop_candidates.sort()
+                _, mzid, mzname, hops = multi_hop_candidates[0]
+                self.analytics.log(f"[{self.name}] Multi-hop ({hops} hops) to hunting zone {mzid} ({mzname}) for Lv{self.level}")
+                self._hunting_zone_id = mzid
+                await self._travel_to_hunting_zone()
+                return True
+        return False
+
     async def _find_and_travel_hunting_zone(self):
         '''Fetch zone map from REST and travel to best zone for level.
         Used when character connects in town with no known hunting zone.
@@ -2627,39 +2779,7 @@ class CharacterAgent:
             return
         self.analytics.log(f"[{self.name}] Finding hunting zone for Lv{self.level}...")
         try:
-            # Prefer the CACHED map (self._cached_map) — /api/world/map is slow
-            # (1.4-4.4s) and flaky: when it returns None (observed 2026-08-04),
-            # the whole block is skipped and the finder loops "Could not find
-            # hunting zone" forever while the char sits IDLE. Cache successful
-            # fetches; refresh at most once every 5 minutes.
-            map_data = self._cached_map
-            if map_data is None or time.time() - getattr(self, '_map_cached_at', 0) > 300:
-                if self.world is not None and self.world.zones:
-                    conns = []
-                    for za, neighbors in self.world.adjacency.items():
-                        for n in neighbors:
-                            conns.append({'zoneAId': za, 'zoneBId': n.get('target_id')})
-                    map_data = {'zones': [
-                        {'id': zid, 'name': zi.name, 'type': zi.zone_type,
-                         'levelRangeMin': zi.level_min, 'levelRangeMax': zi.level_max}
-                        for zid, zi in self.world.zones.items()
-                    ], 'connections': conns}
-                else:
-                    for _attempt in range(3):
-                        map_data = self.rest.get(PATH_WORLD_MAP)
-                        if isinstance(map_data, dict) and map_data.get('zones'):
-                            break
-                        await asyncio.sleep(1)
-                if isinstance(map_data, dict) and map_data.get('zones'):
-                    self._cached_map = map_data
-                    self._map_cached_at = time.time()
-                elif self._cached_map is not None:
-                    # /api/world/map flaked (returned None) AND world not
-                    # loaded — fall back to the LAST GOOD cache instead of
-                    # dropping into the "Could not find hunting zone" loop
-                    # (observed 2026-08-04 healer run: ~9 min stuck after the
-                    # 5-min cache expired mid-run, map fetch returning None).
-                    map_data = self._cached_map
+            map_data = await self._load_world_map()
             if isinstance(map_data, dict) and map_data.get('zones'):
                 # Build zone info from the zones array (has correct types)
                 zones_info = {}
@@ -2671,32 +2791,9 @@ class CharacterAgent:
                         'level_min': z.get('levelRangeMin', 1),
                         'level_max': z.get('levelRangeMax', 99),
                     }
-                # CHECK: is current zone already a valid hunting ground?
-                current = zones_info.get(self.current_zone_id)
                 now = time.time()
-                if current and current.get('type') == 'hunting_ground':
-                    if current['level_min'] <= self.level <= current['level_max']:
-                        self._hunting_zone_id = self.current_zone_id
-                        self.analytics.log(f"[{self.name}] Already in valid hunting zone {self.current_zone_id} ({current['name']}) — staying put")
-                        return
-                    # Slightly above: allow staying if within 5 levels of zone max.
-                    # Travel costs 15-45s of test time and risks landing in a dead
-                    # zone. Better to fight in a slightly low-zone that's productive
-                    # than waste half the test window traveling to a maybe-better zone.
-                    slightly_above = (self.level > current['level_max'] and
-                                      self.level - current['level_max'] <= 5)
-                    if slightly_above:
-                        last_prod = CharacterAgent._global_zone_productivity.get(self.current_zone_id, 0)
-                        if last_prod > 0 and now - last_prod < 300:
-                            self._hunting_zone_id = self.current_zone_id
-                            self.analytics.log(f"[{self.name}] Staying in slightly-above-zone {self.current_zone_id} ({current['name']}, Lv{current['level_min']}-{current['level_max']}, Lv{self.level}) — recent activity detected")
-                            return
-                        # No recent activity data yet (cold start). Stay put anyway
-                        # — the pre-seed + reseed will populate monster counts.
-                        # Traveling to an identical-level zone is no better.
-                        self._hunting_zone_id = self.current_zone_id
-                        self.analytics.log(f"[{self.name}] Staying in slightly-above-zone {self.current_zone_id} ({current['name']}, Lv{current['level_min']}-{current['level_max']}, Lv{self.level}) — no recent data, avoiding wasted travel")
-                        return
+                if self._stay_if_valid_current_zone(zones_info.get(self.current_zone_id), now):
+                    return
                 # Also build connection map for route-finding
                 connections = map_data.get('connections', [])
                 reachable_ids = set()
@@ -2723,103 +2820,10 @@ class CharacterAgent:
                             # Productivity bonus: zones with monsters in last 5 min
                             last_prod = CharacterAgent._global_zone_productivity.get(zid, 0)
                             prod_bonus = 500 if (last_prod > 0 and now - last_prod < 300) else 0
-                            within_level = info['level_min'] <= self.level <= info['level_max']
-                            slightly_above = (self.level > info['level_max'] and 
-                                              self.level - info['level_max'] <= 5 and 
-                                              prod_bonus > 0)
-                            if within_level:
-                                score = (self.level - info['level_min']) + (info['level_max'] - self.level)
-                                # Current zone bonus: heavily prefer staying put over
-                                # traveling to a different zone. Travel costs 15-45s of
-                                # wasted test time and risks landing in a dead zone.
-                                # Only a significantly better zone should trigger travel.
-                                if zid == self.current_zone_id:
-                                    score -= 200  # Strong preference for current zone
-                                candidates.append((score - prod_bonus, zid, info['name']))
-                            elif slightly_above:
-                                # Relax upper bound: allow chars up to 5 levels above
-                                # zone max if zone has been productive recently
-                                over_level = self.level - info['level_max']
-                                score = 50 + over_level * 10  # Penalize for being above
-                                candidates.append((score - prod_bonus, zid, info['name']))
-                            else:
-                                # Record as fallback even if level-mismatched
-                                level_score = abs(self.level - (info['level_min'] + info['level_max']) // 2)
-                                candidates.append((100 + level_score - prod_bonus, zid, info['name']))
-                if not candidates and self._zone_travel_blacklist:
-                    # All reachable zones are blacklisted — no candidates available.
-                    # This happens when the API map says zones are connected but the
-                    # server disagrees (e.g., zone 1 → 44341 fails with 'no connection').
-                    # Instead of clearing the blacklist (which retries same failing zones),
-                    # try multi-hop routing through a known intermediary FIRST.
-                    # Zone 149 (Gludios city) is known to be reachable from zone 1
-                    # and has connections to zones like 64188.
-                    # MUST try this BEFORE town backoff — the travel error handler
-                    # (line 1044) sets _town_auto_backoff on the FIRST failed travel
-                    # attempt from zone 1, which would cause the backoff check below
-                    # to short-circuit before zone 149 routing is ever attempted.
-                    # This was a silent bug (Tick 58 fix): zone 149 routing was gated
-                    # on NOT having town backoff active, but backoff was always set
-                    # before this code was reached.
-                    if self.current_zone_id == 1 and 149 not in self._zone_travel_blacklist:
-                        try:
-                            if self.world is None:
-                                self.world = WorldData(self.rest)
-                                self.world.load()
-                            if self.world and self.world._loaded:
-                                path_to_149 = self.world.find_path(1, 149)
-                                if path_to_149 and len(path_to_149) >= 2:
-                                    self.analytics.log(f"[{self.name}] Routing through zone 149 (Gludios) to escape zone 1")
-                                    self._hunting_zone_id = 149
-                                    self.analytics.log(f"[{self.name}] Traveling to hub 149...")
-                                    await self._travel_to_hunting_zone()
-                                    self._hunting_zone_id = None
-                                    return
-                        except Exception:
-                            pass
-                        # Zone 149 routing already tried but failed — blacklist it
-                        # so the subsequent pathfinding doesn't retry it.
-                        self._zone_travel_blacklist.add(149)
-                    # TOWN BACKOFF: if we've been stuck in zone 1 with repeated failed
-                    # travel attempts (and even zone 149 routing failed), skip the
-                    # blacklist-clear retry loop and go straight to the auto-farm fallback.
-                    # The 120s backoff is set by the travel error handler for zone 1.
-                    if self.current_zone_id == 1 and getattr(self, '_town_auto_backoff', 0) > time.time():
-                        self.analytics.log(f"[{self.name}] Town backoff active ({getattr(self, '_town_auto_backoff', 0) - time.time():.0f}s) — activating auto-farm fallback")
-                        # Activate auto-farm HERE and return immediately. On subsequent
-                        # ticks, the early-return at line 2561-2564 (is_autofarming check)
-                        # will skip zone selection entirely while the 120s backoff is active.
-                        if not self.is_autofarming:
-                            await self.ws_send(MSG_COMBAT_TOGGLE_AUTOFARM, {})
-                            self.is_autofarming = True
-                            self.analytics.log(f"[{self.name}] Auto-farm enabled in town — productive until backoff expires")
-                        return
-                    # Fallback: clear the blacklist so we can retry from scratch.
-                    # The 5s travel_backoff from the error handler prevents spam.
-                    count = len(self._zone_travel_blacklist)
-                    self._zone_travel_blacklist.clear()
-                    self.analytics.log(f"[{self.name}] Cleared blacklist ({count} zones) — retrying with full zone list")
-                    # Rebuild candidates with blacklist cleared
-                    for zid, info in zones_info.items():
-                        if info.get('type') == 'hunting_ground':
-                            reachable = zid in reachable_ids
-                            if reachable:
-                                last_prod = CharacterAgent._global_zone_productivity.get(zid, 0)
-                                prod_bonus = 500 if (last_prod > 0 and now - last_prod < 300) else 0
-                                within_level = info['level_min'] <= self.level <= info['level_max']
-                                slightly_above = (self.level > info['level_max'] and 
-                                                  self.level - info['level_max'] <= 5 and 
-                                                  prod_bonus > 0)
-                                if within_level:
-                                    score = (self.level - info['level_min']) + (info['level_max'] - self.level)
-                                    candidates.append((score - prod_bonus, zid, info['name']))
-                                elif slightly_above:
-                                    over_level = self.level - info['level_max']
-                                    score = 50 + over_level * 10
-                                    candidates.append((score - prod_bonus, zid, info['name']))
-                                else:
-                                    level_score = abs(self.level - (info['level_min'] + info['level_max']) // 2)
-                                    candidates.append((100 + level_score - prod_bonus, zid, info['name']))
+                            candidates.append((self._zone_candidate_score(zid, info, prod_bonus), zid, info['name']))
+                handled, candidates = await self._blacklist_recovery(zones_info, reachable_ids, now, candidates)
+                if handled:
+                    return
                 if candidates:
                     candidates.sort()
                     best_id = candidates[0][1]
@@ -2832,81 +2836,8 @@ class CharacterAgent:
                         # cancel and backoff. The hunting zone is already set above.
                         await self._travel_to_hunting_zone()
                         return
-                else:
-                    # No reachable hunting grounds from current position (e.g., zone 1
-                    # respawn point with no working zone connections). Try a reachable
-                    # CITY zone as an intermediary — from there we can find hunting zones.
-                    # The next _find_and_travel_hunting_zone call (after travel_complete)
-                    # will re-evaluate from the new position.
-                    city_candidates = []
-                    for zid, info in zones_info.items():
-                        if zid in self._zone_travel_blacklist:
-                            continue
-                        if info.get('type') in ('city', 'civilian', 'safe_zone', 'town'):
-                            reachable = zid in reachable_ids
-                            if reachable:
-                                city_candidates.append(zid)
-                    if city_candidates:
-                        # Pick the first reachable city
-                        hub_id = city_candidates[0]
-                        hub_name = zones_info.get(hub_id, {}).get('name', f'Zone{hub_id}')
-                        self.analytics.log(f"[{self.name}] No reachable hunting grounds — "
-                                          f"traveling to hub zone {hub_id} ({hub_name}) first")
-                        # Use _travel_to_hunting_zone's travel mechanism: set hunting zone
-                        # temporarily to the city, travel there, then _find_and_travel will
-                        # re-evaluate from the new position on the next tick.
-                        self._hunting_zone_id = hub_id
-                        self.analytics.log(f"[{self.name}] Traveling to hub {hub_id}...")
-                        await self._travel_to_hunting_zone()
-                        # Don't save the city as hunting zone — clear it so the next
-                        # tick re-evaluates from the new position
-                        self._hunting_zone_id = None
-                        return
-                    # No reachable city either. Try multi-hop pathfinding to any
-                    # level-appropriate hunting ground via BFS. The travel infrastructure
-                    # (_travel_to_hunting_zone → _send_next_travel_hop) already supports
-                    # multi-hop travel — it's the zone SELECTION that was missing multi-hop.
-                    if self.world is None:
-                        try:
-                            self.world = WorldData(self.rest)
-                            self.world.load()
-                        except Exception as e:
-                            self.analytics.log(f"[{self.name}] WorldData init failed ({e})")
-                            self.world = None
-                    if self.world and self.world._loaded:
-                        # Score all hunting grounds reachable via any path, not just direct
-                        now = time.time()
-                        multi_hop_candidates = []
-                        for zid, info in zones_info.items():
-                            if zid in self._zone_travel_blacklist:
-                                continue
-                            if info.get('type') != 'hunting_ground':
-                                continue
-                            within_level = info['level_min'] <= self.level <= info['level_max']
-                            if not within_level:
-                                # Allow up to 5 levels above zone max if globally productive
-                                last_prod = CharacterAgent._global_zone_productivity.get(zid, 0)
-                                prod_active = (last_prod > 0 and now - last_prod < 300)
-                                slightly_above = (self.level > info['level_max'] and
-                                                  self.level - info['level_max'] <= 5 and prod_active)
-                                if not slightly_above:
-                                    continue
-                            path = self.world.find_path(self.current_zone_id, zid)
-                            if path and len(path) > 1:
-                                path_len = len(path) - 1  # Number of hops
-                                # Prefer shorter paths + productive zones
-                                last_prod = CharacterAgent._global_zone_productivity.get(zid, 0)
-                                prod_bonus = 200 if (last_prod > 0 and now - last_prod < 300) else 0
-                                score = (path_len * 10) - prod_bonus
-                                multi_hop_candidates.append((score, zid, info['name'], path_len))
-                        if multi_hop_candidates:
-                            multi_hop_candidates.sort()
-                            score, mzid, mzname, hops = multi_hop_candidates[0]
-                            self.analytics.log(f"[{self.name}] Multi-hop ({hops} hops) to hunting zone "
-                                              f"{mzid} ({mzname}) for Lv{self.level}")
-                            self._hunting_zone_id = mzid
-                            await self._travel_to_hunting_zone()
-                            return
+                elif await self._fallback_city_or_multihop(zones_info, reachable_ids):
+                    return
             self.analytics.log(f"[{self.name}] Could not find hunting zone for Lv{self.level} — clearing blacklist to retry flaky zones")
             # A zone that flaked once ("no connection") must not be banned
             # forever — the server's routing is inconsistent with the API map
