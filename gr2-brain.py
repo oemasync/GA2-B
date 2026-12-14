@@ -469,94 +469,88 @@ def _warehouse_pooling(state, chars):
     _warehouse_accessory_buys(state, chars)
 
 
-def _auction_house(state, chars):
-    # 2c. AUCTION HOUSE
-    # ─────────────────────────────────────────────────
-    state.log("")
-    state.log("═" * 50)
-    state.log("AUCTION HOUSE")
-    state.log("─" * 50)
+_AH_TRACKED_ITEMS = {
+    "Oak Staff": {"itemId": 86,  "shop_price": 137659, "slot": "weapon"},
+    "Arcane Staff": {"itemId": 87, "shop_price": 275318, "slot": "weapon"},
+    "Silver Ring": {"itemId": 111, "shop_price": 19034, "slot": "ring1"},
+    "Silver Amulet": {"itemId": 110, "shop_price": 18072, "slot": "amulet"},
+    "Iron Shield": {"itemId": 94, "shop_price": 27800, "slot": "shield"},
+    "Steel Plate": {"itemId": None, "shop_price": 37000, "slot": "armor"},
+    "Hardened Boots": {"itemId": 104, "shop_price": 22000, "slot": "boots"},
+    "Hardened Tunic": {"itemId": 101, "shop_price": 37000, "slot": "body"},
+}
 
-    # Fetch active listings
-    ah_listings = []
+
+def _ah_fetch_listings(state):
     try:
         ah_data = api_get('/api/auction/listings', state.token)
-        ah_listings = ah_data.get('listings', ah_data if isinstance(ah_data, list) else [])
+        return ah_data.get('listings', ah_data if isinstance(ah_data, list) else [])
     except Exception:
-        pass
+        return []
 
-    # Check AH prices for items we care about
-    tracked_items = {
-        "Oak Staff": {"itemId": 86,  "shop_price": 137659, "slot": "weapon"},
-        "Arcane Staff": {"itemId": 87, "shop_price": 275318, "slot": "weapon"},
-        "Silver Ring": {"itemId": 111, "shop_price": 19034, "slot": "ring1"},
-        "Silver Amulet": {"itemId": 110, "shop_price": 18072, "slot": "amulet"},
-        "Iron Shield": {"itemId": 94, "shop_price": 27800, "slot": "shield"},
-        "Steel Plate": {"itemId": None, "shop_price": 37000, "slot": "armor"},
-        "Hardened Boots": {"itemId": 104, "shop_price": 22000, "slot": "boots"},
-        "Hardened Tunic": {"itemId": 101, "shop_price": 37000, "slot": "body"},
-    }
 
-    ah_deals = []
+def _ah_find_deals(ah_listings):
+    deals = []
     for l in ah_listings:
         iname = l.get('itemName', '')
         price = l.get('pricePerUnit', 0)
-        listing_id = l['id']
-        qty = l.get('quantity', 1)
-        seller = l.get('characterName', '?')
-
-        tracked = tracked_items.get(iname)
+        tracked = _AH_TRACKED_ITEMS.get(iname)
         if tracked and tracked['shop_price']:
             savings = tracked['shop_price'] - price
             pct = int((1 - price / tracked['shop_price']) * 100)
             if savings > 0:
-                ah_deals.append({
-                    "name": iname, "price": price, "listing_id": listing_id,
-                    "savings": savings, "pct": pct, "qty": qty, "seller": seller,
-                    "shop_price": tracked['shop_price'], "item_id": tracked['itemId']
+                deals.append({
+                    "name": iname, "price": price, "listing_id": l['id'],
+                    "savings": savings, "pct": pct, "qty": l.get('quantity', 1),
+                    "seller": l.get('characterName', '?'),
+                    "shop_price": tracked['shop_price'], "item_id": tracked['itemId'],
                 })
+    deals.sort(key=lambda x: -x['savings'])
+    return deals
 
+
+def _ah_char_benefits(deal_name, c):
+    cls = c.get('class', '?')
+    if deal_name == 'Oak Staff':
+        return cls == 'wizard' and c.get('_weapon_stats', {}).get('m_atk', 0) < 32
+    if deal_name == 'Arcane Staff':
+        matk = c.get('_weapon_stats', {}).get('m_atk', 0)
+        return cls == 'wizard' and matk < 55 and matk >= 14
+    if deal_name in ['Silver Ring', 'Silver Amulet']:
+        return True
+    return False
+
+
+def _ah_buy_deal(state, chars, deal):
+    for c in chars:
+        cid = c['id']
+        cname = c['name']
+        if c.get('gold', 0) >= deal['price'] and _ah_char_benefits(deal['name'], c):
+            state.log(f"       \u2192 Buying for {cname} ({deal['price']:,}g)!")
+            try:
+                result = api_post('/api/auction/buy',
+                    {"characterId": cid, "listingId": deal['listing_id'], "quantity": 1},
+                    state.token)
+                state.log(f"       \u2192 {json.dumps(result)}")
+            except urllib.request.HTTPError as e:
+                state.log(f"       \u2192 FAILED: {e.code} {e.read().decode()[:100]}")
+            return  # Buy 1 per cycle
+
+
+def _ah_report_deals(state, chars):
+    ah_deals = _ah_find_deals(_ah_fetch_listings(state))
     if ah_deals:
-        ah_deals.sort(key=lambda x: -x['savings'])
-        state.log("  🏷️  Deals found (cheaper than NPC shop):")
+        state.log("  \U0001f3f7\ufe0f  Deals found (cheaper than NPC shop):")
         for d in ah_deals[:5]:
-            state.log(f"     {d['name']} — {d['price']:,}g ({d['pct']}% off NPC, save {d['savings']:,}g) — {d['seller']}")
-            # Auto-buy if >30% off NPC and we need it (check which chars could use it)
+            state.log(f"     {d['name']} \u2014 {d['price']:,}g ({d['pct']}% off NPC, save {d['savings']:,}g) \u2014 {d['seller']}")
             if d['pct'] >= 30:
-                for c in chars:
-                    cid = c['id']
-                    cname = c['name']
-                    cgold = c.get('gold', 0)
-                    cls = c.get('class', '?')
-                    if cgold >= d['price']:
-                        # Check if char would benefit
-                        benefit = False
-                        if d['name'] == 'Oak Staff' and cls == 'wizard':
-                            wpn = c.get('_weapon_stats', {})
-                            if wpn.get('m_atk', 0) < 32:
-                                benefit = True
-                        elif d['name'] == 'Arcane Staff' and cls == 'wizard':
-                            wpn = c.get('_weapon_stats', {})
-                            if wpn.get('m_atk', 0) < 55 and wpn.get('m_atk', 0) >= 14:
-                                benefit = True
-                        elif d['name'] in ['Silver Ring', 'Silver Amulet']:
-                            benefit = True  # Everyone can use accessories
-
-                        if benefit:
-                            state.log(f"       → Buying for {cname} ({d['price']:,}g)!")
-                            try:
-                                result = api_post('/api/auction/buy',
-                                    {"characterId": cid, "listingId": d['listing_id'], "quantity": 1},
-                                    state.token)
-                                state.log(f"       → {json.dumps(result)}")
-                            except urllib.request.HTTPError as e:
-                                state.log(f"       → FAILED: {e.code} {e.read().decode()[:100]}")
-                            break  # Buy 1 per cycle
+                _ah_buy_deal(state, chars, d)
     else:
         state.log("  No tracked items on AH cheaper than NPC shop")
 
-    # Collect pickups for all characters
-    state.log("  ─")
+
+def _ah_collect_pickups(state, chars):
+    state.log("  \u2500")
     for c in chars:
         cid = c['id']
         cname = c['name']
@@ -568,16 +562,23 @@ def _auction_house(state, chars):
                     iname = p.get('itemName', 'item')
                     qty = p.get('quantity', 1)
                     if not p.get('collected', False):
-                        state.log(f"  📦 {cname}: Collecting {iname} x{qty} from AH")
+                        state.log(f"  \U0001f4e6 {cname}: Collecting {iname} x{qty} from AH")
                         try:
                             result = api_post(f'/api/auction/collect/{pid}', {"characterId": cid}, state.token)
-                            state.log(f"     → {json.dumps(result)[:100]}")
+                            state.log(f"     \u2192 {json.dumps(result)[:100]}")
                         except urllib.request.HTTPError as e:
-                            state.log(f"     → FAILED: {e.code}")
+                            state.log(f"     \u2192 FAILED: {e.code}")
         except Exception:
             pass
 
-    # ─────────────────────────────────────────────────
+
+def _auction_house(state, chars):
+    state.log("")
+    state.log("\u2550" * 50)
+    state.log("AUCTION HOUSE")
+    state.log("\u2500" * 50)
+    _ah_report_deals(state, chars)
+    _ah_collect_pickups(state, chars)
 
 
 def _crafting_materials(state, chars):
