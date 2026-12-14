@@ -233,7 +233,7 @@ def _gear_bag_weapons(cls, bag):
     return bag_staves, bag_swords
 
 
-def _gear_try_equip_best(state, name, cid, candidates, current, stat_label):
+def _gear_try_equip_best(state, name, cid, candidates, current):
     """Equip the best bag candidate when it beats `current`; new current."""
     if not candidates:
         return current
@@ -241,7 +241,7 @@ def _gear_try_equip_best(state, name, cid, candidates, current, stat_label):
     if best[0] <= current:
         return current
     inv_id = best[1]['id']
-    state.log(f"  ⚡ {name}: equipping {best[1]['itemName']} ({stat_label} {best[0]} > {current}) from bag")
+    state.log(f"  ⚡ {name}: equipping {best[1]['itemName']} ({best[0]} > {current}) from bag")
     try:
         result = api_post(f'/api/inventory/{cid}/equip', {"inventoryId": inv_id}, state.token)
         state.log(f"     → {result.get('status', 'failed')}")
@@ -265,10 +265,10 @@ def _gear_weapon_equip(state, cls, name, cid, bag, weapon, wpn_stats, has_weapon
     current_matk = wpn_stats.get('m_atk', 0)
     current_patk = wpn_stats.get('p_atk', 0)
     if cls == 'wizard':
-        current_matk = _gear_try_equip_best(state, name, cid, bag_staves, current_matk, 'M.Atk')
+        current_matk = _gear_try_equip_best(state, name, cid, bag_staves, current_matk)
         _gear_wizard_warnings(state, name, weapon, has_weapon, bag_staves)
     elif cls == 'fighter':
-        current_patk = _gear_try_equip_best(state, name, cid, bag_swords, current_patk, 'P.Atk')
+        current_patk = _gear_try_equip_best(state, name, cid, bag_swords, current_patk)
     return current_matk, current_patk
 
 
@@ -298,7 +298,7 @@ def _gear_accessory_split(bag, equipped):
     return bag_rings, bag_amulets, empty_slots, filled_slots, ring_slots_empty
 
 
-def _gear_accessory_tips(state, cls, name, filled_slots):
+def _gear_accessory_tips(state, cls, filled_slots):
     """Silver Ring/Amulet buy tips for open slots."""
     if not any(s in filled_slots for s in ['ring1', 'ring2']):
         bonus = "+3 M.Atk" if cls == 'wizard' else "+3 P.Atk"
@@ -318,7 +318,7 @@ def _gear_accessories(state, cls, name, cid, bag, equipped):
         for amulet in bag_amulets:
             _gear_equip_item(state, name, cid, amulet, 'amulet', '📿')
             break
-    _gear_accessory_tips(state, cls, name, filled_slots)
+    _gear_accessory_tips(state, cls, filled_slots)
 
 
 def _gear_armor_suggestion(state, c, cls, lv, equipped):

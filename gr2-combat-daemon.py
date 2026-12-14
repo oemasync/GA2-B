@@ -49,8 +49,8 @@ async def main():
         coord._running = False
         log('🛑 Shutting down...')
 
-    signal.signal(signal.SIGTERM, lambda *a: shutdown())
-    signal.signal(signal.SIGINT, lambda *a: shutdown())
+    signal.signal(signal.SIGTERM, lambda *_a: shutdown())
+    signal.signal(signal.SIGINT, lambda *_a: shutdown())
 
     await asyncio.to_thread(_write_pid_file, PID_FILE, os.getpid())
 
