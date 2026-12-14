@@ -404,7 +404,7 @@ class CharacterAgent:
         self._zone_travel_blacklist.clear()
         self._travel_sent_at = 0
 
-    def _handle_combat_start(self, payload):
+    def _handle_combat_start(self, _payload):
         if getattr(self, '_emergency_rest_until', 0) <= time.time():
             self.is_in_combat = True
             self.is_resting = False
@@ -452,7 +452,7 @@ class CharacterAgent:
         handler(payload)
         return True
 
-    def _handle_rest_casting(self, msg_type, payload):
+    def _handle_rest_casting(self, msg_type, _payload):
         """rest_* / casting_start segment of _handle_message."""
         if msg_type == 'combat:rest_start':
             self.is_resting = True

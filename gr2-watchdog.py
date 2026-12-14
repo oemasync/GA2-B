@@ -8,7 +8,7 @@ gr2-autofarm-supervisor.service too: if systemd shows it dead, that's an
 alert (the service has Restart=always, so this only fires if systemd itself
 gave up or the unit was stopped).
 """
-import json, sys, subprocess, os
+import sys, subprocess
 
 sys.path.insert(0, '/home/hindsight/GA2-B')
 sys.path.insert(0, '/home/hindsight/.hermes/scripts')

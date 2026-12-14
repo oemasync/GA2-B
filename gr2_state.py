@@ -2,7 +2,7 @@
 from collections import deque
 from gr2_config import CREDENTIALS
 from gr2_data import PROGRESSION, WEAPON_TREE, ARMOR_TREE
-from gr2_api import api_get, api_post, api_put
+from gr2_api import api_get, api_post
 
 
 # === STATE ===

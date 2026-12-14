@@ -11,7 +11,7 @@ failures). Flow:
   2. BuffBot withdraws, buys Arcane Staff (itemId 87) + Steel armor set,
      equips everything.
 Run with supervisor STOPPED (no slot contention)."""
-import sys, json, time, asyncio, os
+import sys, time, asyncio
 sys.path.insert(0, '/home/hindsight/GA2-B')
 sys.path.insert(0, '/home/hindsight/.hermes/scripts')
 

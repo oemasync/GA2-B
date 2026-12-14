@@ -764,7 +764,7 @@ async def _main_cycle_passes(r, cid_list, state):
     return changed
 
 
-async def _main_log_rates(r, snap, state):
+async def _main_log_rates(_r, snap, state):
     if time.time() - state['last_rate_log'] >= RATE_WINDOW_S:
         rates = report_rates(snap)
         log(f'rates {json.dumps(rates)}')

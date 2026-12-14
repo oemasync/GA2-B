@@ -1,6 +1,5 @@
 """Module ga_coordinator — extracted from grimeage_agent.py (behavior-preserving split)."""
 import asyncio
-import sys
 import time
 from ga_config import ACCOUNT_EMAIL, ACCOUNT_PASSWORD, CHARACTERS
 from ga_analytics import Analytics
