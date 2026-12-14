@@ -3292,216 +3292,72 @@ class CharacterAgent:
         return 0.01
 
     
-    async def _use_best_skill(self, target_id: int):
-        """Use the best available skill from the rotation on a monster target.
-        Fully dynamic — no hardcoded intervals, reads castTimeMs, cooldownSeconds,
-        duration, and weapon requirements from skill data."""
-        if not self.auto_config or not target_id:
-            return
-        now = time.time()
+    def _skill_usable(self, c, target_id, now, hp_pct, mp_pct, current_weapon):
+        """Gate checks for one rotation entry. Returns (sid, skill_info, cast_ms)
+        or None when skipped. Target-death aborts the whole tick via exception-free
+        sentinel: caller checks _target_alive separately before firing."""
+        sid = c.get('skillId')
+        if not sid or not c.get('autoEnabled'):
+            return None
+        skill_info = next((s for s in self.skills if s.get('id') == sid), None)
+        if skill_info and skill_info.get('isPassive'):
+            return None
+        if sid in self.skill_cooldowns and now < self.skill_cooldowns[sid]:
+            return None
+        cast_ms = (skill_info.get('castTimeMs', 0) or 0) if skill_info else 0
+        if skill_info and not self._check_weapon_requirement(skill_info.get('requiredWeapons', []), current_weapon):
+            return None
+        if self._is_dot_skill(skill_info) and sid in self._dot_skills and target_id in self._dot_skills[sid] and now < self._dot_skills[sid][target_id]:
+            return None
+        if self._is_skill_gated(c, hp_pct, mp_pct):
+            return None
+        if skill_info:
+            if self.mp < skill_info.get('mpCost', 0):
+                return None
+        elif mp_pct < 0.05:
+            return None
+        if skill_info and skill_info.get('type') == 'heal':
+            return None
+        return sid, skill_info, cast_ms
 
-        # Global skill block: wait for previous cast to finish + buffer
-        blocked_until = getattr(self, '_skill_blocked_until', 0)
-        if now < blocked_until:
-            return
-
-        # Clear stale pending skill (>15s safety timeout — normally resolves
-        # via combat:attack (wizard) or casting_complete (fighter) events.
-        # 15s is a hard failsafe for non-damaging debuffs or missed events.)
-        if self._pending_skill_sid and self._pending_skill_time > 0:
-            if now - self._pending_skill_time > 15.0:
-                self._pending_skill_sid = None
-                self._pending_skill_time = 0
-
-        # Rotation is presorted in _load_skills_from_rest by uptime efficiency.
-        # Iterate in order and pick the first usable skill.
-        for c in self.auto_config:
-            if not c.get('autoEnabled'):
-                continue
-            sid = c.get('skillId')
-            if not sid:
-                continue
-
-            # Skip passive skills
-            skill_info = next((s for s in self.skills if s.get('id') == sid), None)
-            if skill_info and skill_info.get('isPassive'):
-                continue
-
-            # Cooldown check
-            if sid in self.skill_cooldowns and now < self.skill_cooldowns[sid]:
-                continue
-
-            # Dynamic min interval: cast time + buffer (wizard spells need more)
-            cast_ms = 0
-            if skill_info:
-                cast_ms = skill_info.get('castTimeMs', 0) or 0
-
-            # Weapon requirement check
-            current_weapon = self._get_current_weapon()
-            if skill_info and not self._check_weapon_requirement(skill_info.get('requiredWeapons', []), current_weapon):
-                continue
-
-            # DoT check — use skill's duration if available, default to 8s
-            if self._is_dot_skill(skill_info):
-                if sid in self._dot_skills and target_id in self._dot_skills[sid]:
-                    if now < self._dot_skills[sid][target_id]:
-                        continue
-
-            # HP/MP gate check
-            hp_pct = self.hp / max(self.max_hp, 1)
-            mp_pct = self.mp / max(self.max_mp, 1)
-            if self._is_skill_gated(c, hp_pct, mp_pct):
-                continue
-
-            # MP floor: use actual mp_cost of the skill, not a hardcoded percentage
-            if skill_info:
-                mp_cost = skill_info.get('mpCost', 0)
-                if self.mp < mp_cost:
-                    continue
-            elif mp_pct < 0.05:
-                continue
-
-            # Check if this is a heal-type skill — don't use healing skills on monsters
-            if skill_info and skill_info.get('type') == 'heal':
-                continue
-
-            # Target-alive check: verify monster is still in our list.
-            # Server returns "target not alive" if the monster died between
-            # target selection and skill fire (common in busy zones).
-            target_still_alive = any(
-                m.get('id') == target_id for m in self.monsters
-            )
-            if not target_still_alive:
-                self.analytics.log(f"[{self.name}] Target {target_id} no longer alive — skipping skill")
-                self._target_attack_initiated = False
-                return
-
-            # Fire the skill!
-            # Safety: if target wasn't selected (stale flag from monster respawn),
-            # select it first. Server silently ignores use_skill without select_target.
-            if not self._target_attack_initiated:
-                await self.ws_send(MSG_COMBAT_SELECT_TARGET, {'targetId': target_id, 'targetType': 'monster'})
-                await asyncio.sleep(0.1)
-                self._target_attack_initiated = True
-            await self.ws_send(MSG_COMBAT_USE_SKILL, {
-                'skillId': sid,
-                'targetId': target_id,
-                'targetType': 'monster'
-            })
-            self._total_casts += 1
-            self._pending_skill_sid = sid
-            self._pending_skill_time = time.time()
-            # Track per-skill cast count for damage attribution
-            if sid not in self._skill_damage_log:
-                self._skill_damage_log[sid] = {'casts': 0, 'total_dmg': 0, 'name': skill_info.get('name', f'#{sid}') if skill_info else f'#{sid}'}
-            self._skill_damage_log[sid]['casts'] += 1
-            # Block next skill based on cast time + buffer.
-            # Fighters (physical): casting_complete fires — use empirical or tight API + latency.
-            # Wizards (magical/debuff/heal): casting_complete NEVER fires (server bug) —
-            # use API cast time with a wizard-specific buffer that accounts for gear castSpeedPct.
-            latency = self._get_measured_latency()
-            # Wizard magical/debuff and heal skills share identical block
-            # logic (no completion event for either) — merged per GitRoll
-            # identical-branch smell; fighter/physical falls to else.
-            if skill_info and skill_info.get('type') in ('magical', 'debuff', 'heal'):
-                # Wizard spells: no completion event — use empirical data if available.
-                # Proxy detection via combat:attack with magical/dot damageType
-                # (lines 643-646) records actual cast times in _record_cast_completion.
-                # After 5+ samples use empirical avg + latency instead of 1.5x buffer
-                # for tighter blocks — estimated +15-25% wizard DPS after convergence.
-                if (sid and self._empirical_cast_samples.get(sid, 0) >= 5
-                        and sid in self._empirical_cast_times):
-                    empirical = self._empirical_cast_times[sid]
-                    block_duration = max(empirical + latency, 0.5)
-                else:
-                    block_duration = max(cast_ms / 1000.0 * 2.0, 1.5) if cast_ms > 0 else 1.5
+    def _post_cast_bookkeeping(self, sid, skill_info, cast_ms, target_id, now):
+        """Block/cooldown/DoT bookkeeping after a successful cast (extracted)."""
+        latency = self._get_measured_latency()
+        if skill_info and skill_info.get('type') in ('magical', 'debuff', 'heal'):
+            if (sid and self._empirical_cast_samples.get(sid, 0) >= 5
+                    and sid in self._empirical_cast_times):
+                block_duration = max(self._empirical_cast_times[sid] + latency, 0.5)
             else:
-                # Fighter/physical: casting_complete fires, empirical profiler works
-                block_duration = max(cast_ms / 1000.0 + latency, 0.3) if cast_ms > 0 else max(latency * 2.0, 0.3)
-            self._skill_blocked_until = now + block_duration
-            # Adaptive wake: instead of busy-looping at 200ms, sleep until
-            # just before block expires. 85% of block = wake early enough
-            # that by the time we reach _use_best_skill, block has expired
-            # and we can fire the next skill immediately.
-            self._next_action_time = now + block_duration * 0.85
-            # Set per-skill cooldown: use server cooldown if available and >0,
-            # otherwise use skill-type-aware fallback.
-            # Critically: server starts cooldown timer when cast FINISHES,
-            # not when command is sent. So effective cooldown = cast_time + server_cd.
-            # For wizard/heal skills without completion events, we can't know
-            # when the cast finishes, so we use castTimeMs + raw cooldown.
-            raw_cd = 0
-            if skill_info:
-                raw_cd = skill_info.get('cooldownSeconds', 0) or 0
-            if raw_cd > 0:
-                # Server starts CD at cast completion = castTimeMs/1000 + raw_cd
-                cd_sec = max(cast_ms / 1000.0 + raw_cd, 1.0)
-            else:
-                # No server cooldown data, use 1.5x cast time as fallback
-                cd_sec = max(cast_ms / 1000.0 * 1.5, 1.5)
-            self.skill_cooldowns[sid] = now + cd_sec
-            # Track DoT application — use skill duration if available
-            dot_duration = 8.0
-            if skill_info:
-                dot_duration = skill_info.get('duration', skill_info.get('effectTime', 8.0))
-            if self._is_dot_skill(skill_info):
-                if sid not in self._dot_skills:
-                    self._dot_skills[sid] = {}
-                self._dot_skills[sid][target_id] = now + dot_duration
-            self.analytics.track_skill_use(self.char_id, sid)
-            return  # One skill per tick
+                block_duration = max(cast_ms / 1000.0 * 2.0, 1.5) if cast_ms > 0 else 1.5
+        else:
+            block_duration = max(cast_ms / 1000.0 + latency, 0.3) if cast_ms > 0 else max(latency * 2.0, 0.3)
+        self._skill_blocked_until = now + block_duration
+        self._next_action_time = now + block_duration * 0.85
+        raw_cd = (skill_info.get('cooldownSeconds', 0) or 0) if skill_info else 0
+        cd_sec = max(cast_ms / 1000.0 + raw_cd, 1.0) if raw_cd > 0 else max(cast_ms / 1000.0 * 1.5, 1.5)
+        self.skill_cooldowns[sid] = now + cd_sec
+        if self._is_dot_skill(skill_info):
+            dot_duration = skill_info.get('duration', skill_info.get('effectTime', 8.0)) if skill_info else 8.0
+            self._dot_skills.setdefault(sid, {})[target_id] = now + dot_duration
 
-        # No skill was available — all on cooldown or filtered out.
-        # Calculate staggered CD wake: find the shortest remaining cooldown
-        # among all non-passive, non-filtered skills and set _next_action_time
-        # so we wake up just before it expires. This eliminates 20+ wasteful
-        # 200ms polling ticks waiting for a cooldown window.
+    def _stagger_cd_wake(self, now):
+        """Wake just before the shortest remaining cooldown expires
+        (extracted; keeps the original two staggered sets, last wins)."""
         shortest_cd = None
         for c2 in self.auto_config:
             sid2 = c2.get('skillId')
-            if not sid2: continue
+            if not sid2 or not c2.get('autoEnabled'):
+                continue
             info2 = next((s for s in self.skills if s.get('id') == sid2), None)
-            if info2 and info2.get('isPassive'): continue
-            if not c2.get('autoEnabled'): continue
+            if info2 and info2.get('isPassive'):
+                continue
             if sid2 in self.skill_cooldowns and now < self.skill_cooldowns[sid2]:
                 remaining = self.skill_cooldowns[sid2] - now
                 if shortest_cd is None or remaining < shortest_cd:
                     shortest_cd = remaining
         if shortest_cd is not None:
-            # Wake 100ms before the shortest CD expires, capped at 1s
-            # to keep HP/death/monster checks responsive.
-            wake_delay = max(shortest_cd - 0.1, 0.05)
-            self._next_action_time = now + min(wake_delay, 1.0)
-
-        # Log diagnostic info on first few occurrences to help debug
-        # wizard zero-cast issue (Tick 52).
-        diag_count = getattr(self, '_no_skill_diag_count', 0)
-        if diag_count < 3:
-            self._no_skill_diag_count = diag_count + 1
-            # Count how many skills were skipped by each guard
-            cd_count = 0
-            weapon_count = 0
-            gate_count = 0
-            dot_count = 0
-            for c2 in self.auto_config:
-                if not c2.get('autoEnabled'): continue
-                sid2 = c2.get('skillId')
-                if not sid2: continue
-                info2 = next((s for s in self.skills if s.get('id') == sid2), None)
-                if info2 and info2.get('isPassive'): continue
-                if sid2 in self.skill_cooldowns and now < self.skill_cooldowns[sid2]:
-                    cd_count += 1; continue
-                if info2 and not self._check_weapon_requirement(info2.get('requiredWeapons', []), current_weapon or ''):
-                    weapon_count += 1; continue
-                if self._is_skill_gated(c2, hp_pct, mp_pct):
-                    gate_count += 1; continue
-                if self._is_dot_skill(info2):
-                    dot_active = (sid2 in self._dot_skills and target_id in self._dot_skills[sid2] and now < self._dot_skills[sid2][target_id])
-                    if dot_active:
-                        dot_count += 1
-            self.analytics.log(f"[{self.name}] ⚠️ No usable skill: cd={cd_count} weapon={weapon_count} gate={gate_count} dot={dot_count} total={len(self.auto_config)} mon={len(self.monsters)} target={target_id}")
-        # Stagger next wake to the exact moment the shortest CD expires
-        now = time.time()
+            self._next_action_time = now + min(max(shortest_cd - 0.1, 0.05), 1.0)
+        now2 = time.time()
         shortest_cd = None
         for c in self.auto_config:
             if not c.get('autoEnabled'):
@@ -3510,12 +3366,79 @@ class CharacterAgent:
             if not sid:
                 continue
             cd = self.skill_cooldowns.get(sid, 0)
-            if cd > now:
-                remaining = cd - now
+            if cd > now2:
+                remaining = cd - now2
                 if shortest_cd is None or remaining < shortest_cd:
                     shortest_cd = remaining
         if shortest_cd is not None and shortest_cd > 0.2:
-            self._next_action_time = now + min(shortest_cd - 0.05, 1.0)  # 50ms early, max 1s for safety
+            self._next_action_time = now2 + min(shortest_cd - 0.05, 1.0)
+
+    def _log_no_skill_diag(self, target_id, now, hp_pct, mp_pct, current_weapon):
+        """First-3-occurrences skip-reason diagnostic (extracted)."""
+        diag_count = getattr(self, '_no_skill_diag_count', 0)
+        if diag_count >= 3:
+            return
+        self._no_skill_diag_count = diag_count + 1
+        cd_count = weapon_count = gate_count = dot_count = 0
+        for c2 in self.auto_config:
+            if not c2.get('autoEnabled'):
+                continue
+            sid2 = c2.get('skillId')
+            if not sid2:
+                continue
+            info2 = next((s for s in self.skills if s.get('id') == sid2), None)
+            if info2 and info2.get('isPassive'):
+                continue
+            if sid2 in self.skill_cooldowns and now < self.skill_cooldowns[sid2]:
+                cd_count += 1; continue
+            if info2 and not self._check_weapon_requirement(info2.get('requiredWeapons', []), current_weapon or ''):
+                weapon_count += 1; continue
+            if self._is_skill_gated(c2, hp_pct, mp_pct):
+                gate_count += 1; continue
+            if self._is_dot_skill(info2) and sid2 in self._dot_skills and target_id in self._dot_skills[sid2] and now < self._dot_skills[sid2][target_id]:
+                dot_count += 1
+        self.analytics.log(f"[{self.name}] ⚠️ No usable skill: cd={cd_count} weapon={weapon_count} gate={gate_count} dot={dot_count} total={len(self.auto_config)} mon={len(self.monsters)} target={target_id}")
+
+    async def _use_best_skill(self, target_id: int):
+        """Use the best available skill from the rotation on a monster target.
+        Fully dynamic — no hardcoded intervals, reads castTimeMs, cooldownSeconds,
+        duration, and weapon requirements from skill data."""
+        if not self.auto_config or not target_id:
+            return
+        now = time.time()
+        if now < getattr(self, '_skill_blocked_until', 0):
+            return
+        if self._pending_skill_sid and self._pending_skill_time > 0 and now - self._pending_skill_time > 15.0:
+            self._pending_skill_sid = None
+            self._pending_skill_time = 0
+        hp_pct = self.hp / max(self.max_hp, 1)
+        mp_pct = self.mp / max(self.max_mp, 1)
+        current_weapon = self._get_current_weapon()
+        for c in self.auto_config:
+            picked = self._skill_usable(c, target_id, now, hp_pct, mp_pct, current_weapon)
+            if picked is None:
+                continue
+            sid, skill_info, cast_ms = picked
+            if not any(m.get('id') == target_id for m in self.monsters):
+                self.analytics.log(f"[{self.name}] Target {target_id} no longer alive — skipping skill")
+                self._target_attack_initiated = False
+                return
+            if not self._target_attack_initiated:
+                await self.ws_send(MSG_COMBAT_SELECT_TARGET, {'targetId': target_id, 'targetType': 'monster'})
+                await asyncio.sleep(0.1)
+                self._target_attack_initiated = True
+            await self.ws_send(MSG_COMBAT_USE_SKILL, {'skillId': sid, 'targetId': target_id, 'targetType': 'monster'})
+            self._total_casts += 1
+            self._pending_skill_sid = sid
+            self._pending_skill_time = time.time()
+            if sid not in self._skill_damage_log:
+                self._skill_damage_log[sid] = {'casts': 0, 'total_dmg': 0, 'name': skill_info.get('name', f'#{sid}') if skill_info else f'#{sid}'}
+            self._skill_damage_log[sid]['casts'] += 1
+            self._post_cast_bookkeeping(sid, skill_info, cast_ms, target_id, now)
+            self.analytics.track_skill_use(self.char_id, sid)
+            return
+        self._log_no_skill_diag(target_id, now, hp_pct, mp_pct, current_weapon)
+        self._stagger_cd_wake(now)
 
     def _is_dot_skill(self, skill_info: dict) -> bool:
         if not skill_info:
