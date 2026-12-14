@@ -1329,106 +1329,110 @@ class CharacterAgent:
 
     # ── Shared combat utilities ──
 
+    async def _tick_no_monsters_in_town(self):
+        """Zone-1 path: travel back to hunting zone, then rest check."""
+        if self.combat_state != 'TRAVELING' and time.time() > getattr(self, '_travel_backoff', 0):
+            await self._find_and_travel_hunting_zone()
+        # Even when travel attempts are on backoff or failed, check rest.
+        # A character stuck in town at 30% HP should recover HP/MP
+        # instead of sitting idle for 60+ seconds.
+        await self._check_rest_needed()
+
+    async def _tick_no_monsters_city_escape(self):
+        """City-zone path: the zone finder is the ONLY way back."""
+        if self.combat_state != 'TRAVELING':
+            zi_now = None
+            if self.world and self.world.zones:
+                zi_now = self.world.zones.get(self.current_zone_id)
+            if (zi_now and zi_now.zone_type == 'city') or not self._hunting_zone_id:
+                if time.time() > getattr(self, '_travel_backoff', 0):
+                    await self._find_and_travel_hunting_zone()
+
+    async def _tick_no_monsters_travel_guard(self):
+        """True when tick handled (travel reset / travel sent)."""
+        if self.combat_state == 'TRAVELING':
+            if getattr(self, '_travel_timeout', 0) > 0 and time.time() > self._travel_timeout:
+                self.combat_state = 'IDLE'
+                self._travel_timeout = 0
+                self.analytics.log(f"[{self.name}] Travel timeout expired — resetting travel state")
+            # Also detect stuck travel: if travel was sent but zone
+            # hasn't changed after 30s, the server likely accepted
+            # the command but will never complete it (silent failure,
+            # broken route). Reset so the next tick re-evaluates.
+            elif (getattr(self, '_travel_sent_at', 0) > 0
+                  and time.time() - self._travel_sent_at > 30
+                  and self.current_zone_id == self._zone_at_travel_start):
+                self.combat_state = 'IDLE'
+                self._travel_timeout = 0
+                self._travel_sent_at = 0
+                self.analytics.log(f"[{self.name}] Travel stuck for 30s — resetting to IDLE")
+            return True
+        if self.combat_state != 'TRAVELING':
+            # _travel_to_hunting_zone handles setting combat_state
+            await self._travel_to_hunting_zone()
+        return True
+
+    async def _tick_no_monsters_reseed(self):
+        """True when a reseed was attempted (tick handled)."""
+        if self.is_in_party or self.combat_state == 'TRAVELING':
+            return False
+        if not (self.current_zone_id == self._hunting_zone_id
+                and not self.is_dead and self.hp > 0):
+            return False
+        now = time.time()
+        # Adaptive reseed interval: base 10s, extend by 10s per failure.
+        # This was 20+count*20 but that took 60s for 2 reseeds in 60s tests —
+        # zone surf (3 failures) never triggered. 10+count*10 gives 10,20,30s
+        # intervals so zone surf fires within a 60s test window.
+        reseed_interval = 10 + self._failed_seed_count * 10
+        if now - self._last_seed_time <= reseed_interval:
+            return False
+        # Don't waste reseed while recovering — server won't spawn
+        # monsters for a low-HP character. Wait until HP is healthy.
+        if self.hp / max(self.max_hp, 1) >= self.rest_hp_target * 0.8:
+            await self._reseed_monsters()
+        return True
+
+    async def _tick_no_monsters_autofarm_fallback(self):
+        if (self.combat_state != 'TRAVELING'
+                and self.current_zone_id == self._hunting_zone_id
+                and not self.is_autofarming
+                and self._failed_seed_count >= 3
+                and not self.is_dead and self.hp > 0
+                and self.hp / max(self.max_hp, 1) >= self.rest_hp_target * 0.8):
+            self.analytics.log(f"[{self.name}] Dead zone — enabling auto-farm fallback")
+            await self.ws_send('start_autofarm', {})
+            self.combat_state = 'IDLE'
+            return True
+        return False
+
     async def _tick_no_monsters(self):
         """No-monster path of _combat_tick (extracted; returns True
         when the tick is handled and must return)."""
-        # If no monsters, check if we need to travel back after respawn
-        # CRITICAL: Only set IDLE if NOT TRAVELING — the travel guard on line 1028
-        # is a second check, but combat_state must not be clobbered here.
+        # CRITICAL: never clobber combat_state='TRAVELING' here.
         if not self.monsters:
-            # After respawn we might be in town — travel back to hunting zone
             if self.current_zone_id == 1:
-                # In town — use reachability-aware zone finder with backoff
-                if self.combat_state != 'TRAVELING' and time.time() > getattr(self, '_travel_backoff', 0):
-                    await self._find_and_travel_hunting_zone()
-                # Even when travel attempts are on backoff or failed, check rest.
-                # A character stuck in town at 30% HP should recover HP/MP
-                # instead of sitting idle for 60+ seconds.
-                await self._check_rest_needed()
+                await self._tick_no_monsters_in_town()
                 return
-            # City escape (zone 149): the zone finder is the ONLY way back —
-            # _hunting_zone_id may be None after the travel error handler
-            # cleared it, and without this call the char sits IDLE in the
-            # city forever at full HP (observed 2026-08-04 manual run:
-            # 9 min IDLE in Gludios with 0 monsters, 0 gold).
-            if self.combat_state != 'TRAVELING':
-                zi_now = None
-                if self.world and self.world.zones:
-                    zi_now = self.world.zones.get(self.current_zone_id)
-                if (zi_now and zi_now.zone_type == 'city') or not self._hunting_zone_id:
-                    if time.time() > getattr(self, '_travel_backoff', 0):
-                        await self._find_and_travel_hunting_zone()
+            await self._tick_no_monsters_city_escape()
             if self._hunting_zone_id and self.current_zone_id != self._hunting_zone_id:
-                # Travel timeout: if we've been stuck in TRAVELING past the
-                # travel timeout (90s for multi-hop), reset to IDLE so the
-                # next tick can re-evaluate the zone.
-                if self.combat_state == 'TRAVELING':
-                    if getattr(self, '_travel_timeout', 0) > 0 and time.time() > self._travel_timeout:
-                        self.combat_state = 'IDLE'
-                        self._travel_timeout = 0
-                        self.analytics.log(f"[{self.name}] Travel timeout expired — resetting travel state")
-                    # Also detect stuck travel: if travel was sent but zone
-                    # hasn't changed after 30s, the server likely accepted
-                    # the command but will never complete it (silent failure,
-                    # broken route). Reset so the next tick re-evaluates.
-                    elif (getattr(self, '_travel_sent_at', 0) > 0
-                          and time.time() - self._travel_sent_at > 30
-                          and self.current_zone_id == self._zone_at_travel_start):
-                        self.combat_state = 'IDLE'
-                        self._travel_timeout = 0
-                        self._travel_sent_at = 0
-                        self.analytics.log(f"[{self.name}] Travel stuck for 30s — resetting to IDLE")
-                    return
-                if self.combat_state != 'TRAVELING':
-                    # _travel_to_hunting_zone handles setting combat_state
-                    await self._travel_to_hunting_zone()
+                await self._tick_no_monsters_travel_guard()
                 return
-            # Even with no monsters, check if we need rest (low HP/MP from previous fight)
             if self.combat_state != 'TRAVELING':
-                rested = await self._check_rest_needed()
-                if rested:
+                if await self._check_rest_needed():
                     return  # Don't set IDLE if we're now resting
-            # Re-seed monsters if we're in a hunting zone with 0 monsters
-            # Server doesn't spawn monsters without recent auto-farm activity.
-            # Reseed skipped in party mode — coordinator handles it
-            if not self.is_in_party and self.combat_state != 'TRAVELING':
-                if (self.current_zone_id == self._hunting_zone_id
-                        and not self.is_dead and self.hp > 0):
-                    now = time.time()
-                    # Adaptive reseed interval: base 10s, extend by 10s per failure.
-                    # This was 20+count*20 but that took 60s for 2 reseeds in 60s tests —
-                    # zone surf (3 failures) never triggered. 10+count*10 gives 10,20,30s
-                    # intervals so zone surf fires within a 60s test window.
-                    reseed_interval = 10 + self._failed_seed_count * 10
-                    if now - self._last_seed_time > reseed_interval:
-                        # Don't waste reseed while recovering — server won't spawn
-                        # monsters for a low-HP character. Wait until HP is healthy.
-                        hp_ok = self.hp / max(self.max_hp, 1) >= self.rest_hp_target * 0.8
-                        if hp_ok:
-                            await self._reseed_monsters()
-                        return
+            if await self._tick_no_monsters_reseed():
+                return
             # If in a party, don't go IDLE — role handlers can use party leader's targets
             if self.is_in_party:
                 pass  # Fall through to role-specific handler
             else:
-                # Auto-farm fallback: if we've exhausted reseeds and can't find
-                # a better zone, enable auto-farm to at least produce some
-                # XP/gold instead of sitting IDLE. This handles characters
-                # stuck in dead zones with no reachable alternatives.
-                if (self.combat_state != 'TRAVELING'
-                        and self.current_zone_id == self._hunting_zone_id
-                        and not self.is_autofarming
-                        and self._failed_seed_count >= 3
-                        and not self.is_dead and self.hp > 0
-                        and self.hp / max(self.max_hp, 1) >= self.rest_hp_target * 0.8):
-                    self.analytics.log(f"[{self.name}] Dead zone — enabling auto-farm fallback")
-                    await self.ws_send('start_autofarm', {})
-                    self.combat_state = 'IDLE'
+                # Auto-farm fallback for dead zones with no reachable alternatives.
+                if await self._tick_no_monsters_autofarm_fallback():
                     return
                 if self.combat_state != 'TRAVELING':
                     self.combat_state = 'IDLE'
                 return
-
 
     async def _respawn_if_dead(self) -> bool:
         """Respawn if dead. Returns True if we were dead."""
