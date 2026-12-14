@@ -283,6 +283,49 @@ async def respawn_char(rest, cid, cfg, max_s=30):
         await a.disconnect()
 
 
+async def _travel_prepare_agent(a):
+    """Stop-attack + rest-toggle so the server accepts travel."""
+    try:
+        await a.ws_send('combat:stop_attack', {})
+    except Exception:
+        pass
+    await asyncio.sleep(0.5)
+    try:
+        await a.ws_send('combat:rest', {})
+        await asyncio.sleep(0.3)
+        await a.ws_send('combat:cancel_rest', {})
+        await asyncio.sleep(0.3)
+    except Exception:
+        pass
+
+
+def _travel_build_path(a, target):
+    """Adjacent-hop path from the world map; direct fallback."""
+    try:
+        if a.world is None:
+            from grimeage_agent import WorldData
+            a.world = WorldData(a.rest)
+            a.world.load()
+        if a.world and a.world._loaded and a.world.adjacency:
+            path = a.world.find_path(a.current_zone_id, target)
+            if path and len(path) >= 2:
+                return path
+    except Exception:
+        pass
+    return [a.current_zone_id, target]
+
+
+async def _travel_hop_wait(rest, cid, hop, max_s):
+    """Wait for a hop to land. True when the char arrived."""
+    t0 = time.time()
+    while time.time() - t0 < max_s:
+        await asyncio.sleep(0.5)
+        c = rest_state(rest, cid)
+        if c and c.get('zone') == hop:
+            return True
+    return False
+
+
 async def travel_to_zone(rest, cid, cfg, target=PARTY_ZONE, max_s=25):
     """Travel a LIVE char to a zone. Assumes a WS slot is free.
 
@@ -305,47 +348,18 @@ async def travel_to_zone(rest, cid, cfg, target=PARTY_ZONE, max_s=25):
     try:
         if a.current_zone_id == target:
             return True, f'already-in-{target}'
-        try:
-            await a.ws_send('combat:stop_attack', {})
-        except Exception:
-            pass
-        await asyncio.sleep(0.5)
-        try:
-            await a.ws_send('combat:rest', {})
-            await asyncio.sleep(0.3)
-            await a.ws_send('combat:cancel_rest', {})
-            await asyncio.sleep(0.3)
-        except Exception:
-            pass
-        # Build the hop list (adjacent-only). Fall back to direct if unknown.
-        path = None
-        try:
-            if a.world is None:
-                from grimeage_agent import WorldData
-                a.world = WorldData(a.rest)
-                a.world.load()
-            if a.world and a.world._loaded and a.world.adjacency:
-                path = a.world.find_path(a.current_zone_id, target)
-        except Exception:
-            path = None
-        if not (path and len(path) >= 2):
-            path = [a.current_zone_id, target]
+        await _travel_prepare_agent(a)
+        path = _travel_build_path(a, target)
         # Travel hop-by-hop; the server rejects non-adjacent single hops.
         a.combat_state = 'TRAVELING'
         for hop_idx in range(1, len(path)):
             hop = path[hop_idx]
             a.travel_complete.clear()
             await a.ws_send('start_travel', {'path': [hop]})
-            t0 = time.time()
-            while time.time() - t0 < max_s:
-                await asyncio.sleep(0.5)
-                c = rest_state(a.rest, cid)
-                if c and c.get('zone') == hop:
-                    break
-            c = rest_state(a.rest, cid)
-            if not c or c.get('zone') != hop:
+            if not await _travel_hop_wait(rest, cid, hop, max_s):
+                c = rest_state(rest, cid)
                 return False, f'travel-timeout-still-{c.get("zone") if c else "?"}'
-        c = rest_state(a.rest, cid)
+        c = rest_state(rest, cid)
         if c and c.get('zone') == target:
             return True, f'arrived-{target}'
         return False, f'travel-failed-{c.get("zone") if c else "?"}'
@@ -563,44 +577,12 @@ def report_rates(snap):
     return out
 
 
-async def rotate_slots(rest, cid_list, target_zone=PARTY_ZONE):
-    """Fair-rotation: if a char is alive+in-zone but AF-off (sidelined by the
-    2-farmer cap), swap it into a slot by pausing the farmer that has been
-    farming the longest. Returns log lines.
-
-    SAFETY (2026-08-05): a farmer paused while standing in the hunting zone is
-    monster bait — HermesHeal was repeatedly killed this way (rot-pause at
-    14:56 → dead by 15:00, standing idle in zone 53). Before pausing the
-    victim we FIRST travel it back to the safe city (Gludios 149) so it rests
-    safely while sidelined, and mark it _sheltered so the ensure pass doesn't
-    drag it back. The incoming char then takes the freed slot (its _sheltered
-    flag is cleared). Travel of the victim happens WHILE it still farms (no
-    slot needed for the victim's own WS); the slot is only freed by the pause
-    AFTER arrival.
-    """
+async def _rotate_shelter_victim(rest, victim):
+    """Move the victim to the safe city before pausing it. Returns log lines."""
     out = []
-    # Idle = alive, AF-off, and either in its hunting zone OR sheltered in the
-    # safe city (resting from a prior rotation — still eligible for its turn).
-    idle = [c for c in cid_list
-            if (rest_state(rest, c) or {}).get('hp', 0) > 0
-            and (rest_state(rest, c) or {}).get('zone') in (CHAR_ZONE.get(c, target_zone), SAFE_ZONE)
-            and rest_af(rest, c) is not True]
-    if not idle:
-        return out  # everyone farming (or dead/out-of-zone handled elsewhere)
-    farmers = [c for c in cid_list if rest_af(rest, c) is True]
-    if not farmers:
-        return out  # no farmer to swap with; enable_* passes handle this
-    # Swap the highest-priority idle char into a slot, pausing the farmer
-    # who has farmed the longest (fair — no one hoards a slot forever).
-    cid = idle[0]  # ORDER-ordered = lowest id first = BuffBot gets in first
-    victim = max(farmers, key=lambda x: _farmer_started.get(x, 0) or 0)
-    # SAFETY: move the victim to the safe city BEFORE pausing so it never
-    # stands idle in the hunting zone (HermesHeal death pattern 2026-08-05).
     v_cfg = CHARACTERS[victim]
     v_st = rest_state(rest, victim) or {}
     if v_st.get('zone') != SAFE_ZONE:
-        # Travel while still farming — the victim's own WS is fine; only the
-        # 2-farmer cap matters and it's not being evicted (it's a farmer).
         try:
             _, msg_t = await travel_to_zone(rest, victim, v_cfg, SAFE_ZONE)
             out.append(f'{v_cfg["name"]}:rot-shelter:{msg_t}')
@@ -611,9 +593,12 @@ async def rotate_slots(rest, cid_list, target_zone=PARTY_ZONE):
     out.append(f'{v_cfg["name"]}:rot-pause:{msg}')
     _sheltered[victim] = time.time()  # ensure pass must not drag it back
     await asyncio.sleep(3)
-    _sheltered.pop(cid, None)  # the incoming char is back in the rotation
-    # If the incoming char is resting in the safe city, travel it to its zone
-    # FIRST (AF-on in the city farms nothing / is wrong).
+    return out
+
+
+async def _rotate_bring_in(rest, cid, target_zone):
+    """Travel the incoming char out of the safe city (if needed), then AF-on."""
+    out = []
     c_st = rest_state(rest, cid) or {}
     if c_st.get('zone') == SAFE_ZONE:
         try:
@@ -626,8 +611,31 @@ async def rotate_slots(rest, cid_list, target_zone=PARTY_ZONE):
     _, msg = await toggle_af(rest, cid, CHARACTERS[cid], on=True)
     out.append(f'{CHARACTERS[cid]["name"]}:rot-in:{msg}')
     await asyncio.sleep(3)
-    # The rotated-out char is now in the safe city — the ensure pass will
-    # travel it back when its slot comes around again.
+    return out
+
+
+async def rotate_slots(rest, cid_list, target_zone=PARTY_ZONE):
+    """Fair-rotation: swap an idle char into a farmer slot, pausing the
+    longest-farming char. The victim is sheltered to the safe city BEFORE
+    pausing (HermesHeal death pattern 2026-08-05); the incoming char is
+    marked active again via _sheltered/_farmer_started bookkeeping."""
+    out = []
+    # Idle = alive, AF-off, and either in its hunting zone OR sheltered in the
+    # safe city (resting from a prior rotation — still eligible for its turn).
+    idle = [c for c in cid_list
+            if (rest_state(rest, c) or {}).get('hp', 0) > 0
+            and (rest_state(rest, c) or {}).get('zone') in (CHAR_ZONE.get(c, target_zone), SAFE_ZONE)
+            and rest_af(rest, c) is not True]
+    if not idle:
+        return out  # everyone farming (or dead/out-of-zone handled elsewhere)
+    farmers = [c for c in cid_list if rest_af(rest, c) is True]
+    if not farmers:
+        return out  # no farmer to swap with; enable_* passes handle this
+    cid = idle[0]  # ORDER-ordered = lowest id first = BuffBot gets in first
+    victim = max(farmers, key=lambda x: _farmer_started.get(x, 0) or 0)
+    out += await _rotate_shelter_victim(rest, victim)
+    _sheltered.pop(cid, None)  # the incoming char is back in the rotation
+    out += await _rotate_bring_in(rest, cid, target_zone)
     _farmer_started[victim] = 0
     _farmer_started[cid] = time.time()
     return out
