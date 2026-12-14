@@ -2216,6 +2216,47 @@ class CharacterAgent:
                           f"{'✓ recovered' if recovered else '✗ interrupted'}")
         return recovered
 
+    @staticmethod
+    def _zones_info_from_map(map_data):
+        """{id: info-dict} from a world-map payload (deduped x3)."""
+        zones_info = {}
+        for z in map_data['zones']:
+            zid = z['id']
+            zones_info[zid] = {
+                'name': z.get('name', f'Zone{zid}'),
+                'type': z.get('type', ''),
+                'level_min': z.get('levelRangeMin', 1),
+                'level_max': z.get('levelRangeMax', 99),
+            }
+        return zones_info
+
+    @staticmethod
+    def _reachable_from(connections, zone_id):
+        """Directly-connected zone ids (deduped)."""
+        reachable = set()
+        for c in connections:
+            if c.get('zoneAId') == zone_id:
+                reachable.add(c['zoneBId'])
+            elif c.get('zoneBId') == zone_id:
+                reachable.add(c['zoneAId'])
+        return reachable
+
+    def _surf_escape(self, hub_msg, require_not_current=True):
+        """Exhausted-surf escape: try hub 149, else town (deduped x2).
+        require_not_current preserves the exhaustion branch's
+        hunting-zone!=149 guard; the no-candidates branch had none."""
+        if 149 not in self._zone_travel_blacklist and (not require_not_current or self._hunting_zone_id != 149):
+            self.analytics.log(hub_msg)
+            self._surf_visited.clear()
+            self._hunting_zone_id = 149
+            self._last_seed_time = time.time() + 30
+            return True
+        self.analytics.log(f"[{self.name}] Surf zones exhausted — escaping to town...")
+        self._surf_visited.clear()
+        self._hunting_zone_id = 1
+        self._last_seed_time = time.time() + 30
+        return True
+
     def _surf_to_next_zone(self):
         """Cycle through reachable hunting zones to find one with activity.
         Instead of upgrading to a 'better' zone, visits all directly-connected
@@ -2227,24 +2268,8 @@ class CharacterAgent:
             if not isinstance(map_data, dict) or not map_data.get('zones'):
                 return
 
-            zones_info = {}
-            for z in map_data['zones']:
-                zid = z['id']
-                zones_info[zid] = {
-                    'name': z.get('name', f'Zone{zid}'),
-                    'type': z.get('type', ''),
-                    'level_min': z.get('levelRangeMin', 1),
-                    'level_max': z.get('levelRangeMax', 99),
-                }
-
-            # Build directly-reachable hunting grounds from current zone
-            connections = map_data.get('connections', [])
-            reachable = set()
-            for c in connections:
-                if c.get('zoneAId') == current:
-                    reachable.add(c['zoneBId'])
-                elif c.get('zoneBId') == current:
-                    reachable.add(c['zoneAId'])
+            zones_info = self._zones_info_from_map(map_data)
+            reachable = self._reachable_from(map_data.get('connections', []), current)
 
             # Filter to hunting grounds suitable for our level
             # ENHANCED: Allow up to 5 levels above max if zone has recent global activity
@@ -2289,23 +2314,7 @@ class CharacterAgent:
                 candidates.append((-recency_score, zid, info['name']))
 
             if not candidates:
-                # Try zone 149 (Gludios city hub) first — it connects to Lv21-24
-                # zones like 64188 that aren't reachable from zone 1 or low-level
-                # zones. This is the same pattern as _find_and_travel_hunting_zone's
-                # zone 149 escape for town-stuck characters (Tick 65).
-                if 149 not in self._zone_travel_blacklist:
-                    self.analytics.log(f"[{self.name}] No alternative hunting zones reachable — trying zone 149 (Gludios hub)...")
-                    self._surf_visited.clear()
-                    self._hunting_zone_id = 149
-                    self._last_seed_time = time.time() + 30
-                    return
-                self.analytics.log(f"[{self.name}] No alternative hunting zones reachable — all surf zones exhausted. Escaping to town...")
-                # All surf candidates exhausted. Travel to zone 1 (town) to re-evaluate
-                # from a position where more zones may be reachable (e.g., zone 1 → 44341).
-                # The combat tick will call _find_and_travel_hunting_zone after arrival.
-                self._surf_visited.clear()
-                self._hunting_zone_id = 1  # Set to town zone
-                self._last_seed_time = time.time() + 30  # Don't reseed in town
+                self._surf_escape(f"[{self.name}] No alternative hunting zones reachable — trying zone 149 (Gludios hub)...", require_not_current=False)
                 return
 
             candidates.sort()
@@ -2321,17 +2330,7 @@ class CharacterAgent:
             global_prod = CharacterAgent._global_zone_productivity.get(best_id, 0)
             best_stale = (global_prod == 0 or time.time() - global_prod > 300)
             if best_visited and best_stale:
-                # Try zone 149 first before escaping to town
-                if 149 not in self._zone_travel_blacklist and self._hunting_zone_id != 149:
-                    self.analytics.log(f"[{self.name}] Best candidate {best_id} unproductive — trying zone 149 (Gludios hub)...")
-                    self._surf_visited.clear()
-                    self._hunting_zone_id = 149
-                    self._last_seed_time = time.time() + 30
-                    return
-                self.analytics.log(f"[{self.name}] Best candidate {best_id} already visited and unproductive — all zones exhausted. Escaping to town...")
-                self._surf_visited.clear()
-                self._hunting_zone_id = 1  # Town zone
-                self._last_seed_time = time.time() + 30
+                self._surf_escape(f"[{self.name}] Best candidate {best_id} unproductive — trying zone 149 (Gludios hub)...")
                 return
 
             self.analytics.log(f"[{self.name}] Surfing to {best_id} ({best_name})")
@@ -2354,29 +2353,12 @@ class CharacterAgent:
             if not isinstance(map_data, dict) or not map_data.get('zones'):
                 return
 
-            # Build zone info
-            zones_info = {}
-            for z in map_data['zones']:
-                zid = z['id']
-                zones_info[zid] = {
-                    'name': z.get('name', f'Zone{zid}'),
-                    'type': z.get('type', ''),
-                    'level_min': z.get('levelRangeMin', 1),
-                    'level_max': z.get('levelRangeMax', 99),
-                }
+            zones_info = self._zones_info_from_map(map_data)
 
             current_info = zones_info.get(current, {})
             current_min = current_info.get('level_min', 1)
 
-            # Build set of zones directly connected to current zone
-            # Server only supports single-hop travel via start_travel {'path': [dest]}
-            connections = map_data.get('connections', [])
-            directly_reachable = set()
-            for c in connections:
-                if c.get('zoneAId') == current:
-                    directly_reachable.add(c['zoneBId'])
-                elif c.get('zoneBId') == current:
-                    directly_reachable.add(c['zoneAId'])
+            directly_reachable = self._reachable_from(map_data.get('connections', []), current)
 
             # Find candidates: hunting grounds, not current zone, covers level
             # ENHANCED: Also allow zones up to 5 levels below char if productive
@@ -2650,16 +2632,7 @@ class CharacterAgent:
         try:
             map_data = await self._load_world_map()
             if isinstance(map_data, dict) and map_data.get('zones'):
-                # Build zone info from the zones array (has correct types)
-                zones_info = {}
-                for z in map_data['zones']:
-                    zid = z['id']
-                    zones_info[zid] = {
-                        'name': z.get('name', f'Zone{zid}'),
-                        'type': z.get('type', ''),
-                        'level_min': z.get('levelRangeMin', 1),
-                        'level_max': z.get('levelRangeMax', 99),
-                    }
+                zones_info = self._zones_info_from_map(map_data)
                 now = time.time()
                 if self._stay_if_valid_current_zone(zones_info.get(self.current_zone_id), now):
                     return
