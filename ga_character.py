@@ -1880,6 +1880,42 @@ class CharacterAgent:
             self._zone_backoff_until = 0
             self._surf_to_next_zone()
 
+    async def _reseed_try_autofarm(self):
+        """start_autofarm with stale-party recovery (leave + retry)."""
+        await self.start_autofarm()
+        await asyncio.sleep(0.5)
+        if not self.is_autofarming:
+            self.analytics.log(f"[{self.name}] Auto-farm rejected — leaving stale party...")
+            self.is_in_party = False  # Clear local state so reseed loop doesn't skip
+            self.party_members = {}
+            await self.ws_send(MSG_PARTY_LEAVE, {})
+            await asyncio.sleep(3)  # Give server time to process party:leave
+            self.analytics.log(f"[{self.name}] Retrying auto-farm after party leave...")
+            await self.start_autofarm()
+            await asyncio.sleep(0.5)
+
+    async def _reseed_wait_for_monsters(self):
+        """Dynamic wait: stop early once >=2 monsters; 20s cap."""
+        waited = 0
+        while waited < 20:
+            await asyncio.sleep(2)
+            waited += 2
+            if len(self.monsters) >= 2:
+                break
+
+    async def _reseed_phase2_cleanup(self):
+        """No-monsters cleanup: toggle again + 7s combat cooldown wait."""
+        await self._reseed_try_autofarm()
+        await self.stop_autofarm()
+        await asyncio.sleep(0.5)
+        # Phase 3: the toggle re-entered combat — send second stop_attack
+        # and wait for the server's ~6-10s combat cooldown to expire.
+        await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
+        await asyncio.sleep(7.0)
+        self.is_in_combat = False
+        self.is_autofarming = False
+        self._rest_blocked_until = 0
+
     async def _reseed_monsters(self):
         """Brief auto-farm toggle to trigger server monster spawning.
         Server only sends combat:monster_spawned events when auto-farm
@@ -1900,34 +1936,10 @@ class CharacterAgent:
 
         old_count = len(self.monsters)
         self.analytics.log(f"[{self.name}] Re-seeding monsters (zone {self.current_zone_id})...")
-        await self.start_autofarm()
-        # Wait briefly to see if auto-farm was accepted
-        await asyncio.sleep(0.5)
-        if not self.is_autofarming:
-            # Auto-farm was rejected (likely server-side party state not on client).
-            # Leave party and retry — wait for server confirmation.
-            self.analytics.log(f"[{self.name}] Auto-farm rejected — leaving stale party...")
-            self.is_in_party = False  # Clear local state so reseed loop doesn't skip
-            self.party_members = {}
-            await self.ws_send(MSG_PARTY_LEAVE, {})
-            await asyncio.sleep(3)  # Give server time to process party:leave
-            self.analytics.log(f"[{self.name}] Retrying auto-farm after party leave...")
-            await self.start_autofarm()
-            await asyncio.sleep(0.5)
+        await self._reseed_try_autofarm()
         # Dynamic reseed: check monsters every 2s, stop early when we have enough
-        # Reduces downtime from fixed 20s to as little as 2s if monsters appear quickly
-        # Set to 20s based on empirical data: 12s produced 0 monsters at 08:25 AM
-        # (Tick 53 correction from Tick 52c reduction). 20s reliably produces 2-3
-        # monsters in moderate-activity zones. Dynamic early exit (>=2 monsters)
-        # minimizes waste in active zones with existing population.
-        max_wait = 20
-        check_interval = 2
-        waited = 0
-        while waited < max_wait:
-            await asyncio.sleep(check_interval)
-            waited += check_interval
-            if len(self.monsters) >= 2:
-                break
+        # (20s cap — 12s produced 0 monsters empirically).
+        await self._reseed_wait_for_monsters()
         await self.stop_autofarm()
         self.is_autofarming = False
         await asyncio.sleep(0.5)
@@ -1935,30 +1947,10 @@ class CharacterAgent:
         self._target_attack_initiated = False
         await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
         await asyncio.sleep(1.0)
-        # Phase 2: if no monsters appeared, the auto-farm toggle left server in
-        # combat state (sends combat:start WS events). This overrides the IDLE
-        # state set by _combat_tick, keeping the character in FIGHTING with 0
-        # monsters — causing HP drain from 100% → 26% over 60s (outdated 2.0s
-        # sleep alone was insufficient — Tick 34/46 force-exit pattern needed).
+        # Phase 2: if no monsters appeared, the auto-farm toggle left the
+        # server in combat state — run the force-exit cooldown cleanup.
         if len(self.monsters) == 0:
-            await self.start_autofarm()
-            await asyncio.sleep(0.5)
-            if not self.is_autofarming:
-                self.is_in_party = False
-                self.party_members = {}
-                await self.ws_send(MSG_PARTY_LEAVE, {})
-                await asyncio.sleep(3)
-                await self.start_autofarm()
-                await asyncio.sleep(0.5)
-            await self.stop_autofarm()
-            await asyncio.sleep(0.5)
-            # Phase 3: the toggle re-entered combat — send second stop_attack
-            # and wait for the server's ~6-10s combat cooldown to expire.
-            await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
-            await asyncio.sleep(7.0)
-            self.is_in_combat = False
-            self.is_autofarming = False
-            self._rest_blocked_until = 0
+            await self._reseed_phase2_cleanup()
         else:
             # Monsters appeared — light cleanup, no force-exit needed
             self.is_in_combat = False
