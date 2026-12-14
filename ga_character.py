@@ -404,38 +404,84 @@ class CharacterAgent:
         self._zone_travel_blacklist.clear()
         self._travel_sent_at = 0
 
+    def _handle_combat_start(self, payload):
+        if getattr(self, '_emergency_rest_until', 0) <= time.time():
+            self.is_in_combat = True
+            self.is_resting = False
+            self.combat_state = 'FIGHTING'
+
+    def _handle_heal_applied(self, payload):
+        self._handle_heal(payload)
+        # Healing skill completed — measure cast time
+        if (self._pending_skill_sid and self._pending_skill_time > 0
+                and payload.get('casterId') == self.char_id):
+            self._record_cast_completion()
+
+    def _handle_attack_and_cast(self, payload):
+        self._handle_attack(payload)
+        self._maybe_record_cast_on_attack(payload)
+
     def _handle_combat_lifecycle(self, msg_type, payload):
         """combat:start -> heal_applied segment of _handle_message."""
-        if msg_type == 'combat:start':
-            if getattr(self, '_emergency_rest_until', 0) <= time.time():
-                self.is_in_combat = True
-                self.is_resting = False
-                self.combat_state = 'FIGHTING'
+        handlers = {
+            'combat:start': self._handle_combat_start,
+            MSG_COMBAT_ATTACK: self._handle_attack_and_cast,
+            'combat:heal_applied': self._handle_heal_applied,
+            'combat:monster_died': self._handle_monster_died,
+            'combat:monster_update': self._handle_monster_update,
+            'combat:rewards': self._handle_rewards,
+            'combat:player_died': self._handle_player_died,
+        }
+        handler = handlers.get(msg_type)
+        if handler is not None:
+            handler(payload)
             return True
-        if msg_type == MSG_COMBAT_ATTACK:
-            self._handle_attack(payload)
-            self._maybe_record_cast_on_attack(payload)
+        return bool(self._handle_session_restore(msg_type, payload))
+
+    def _handle_player_and_state(self, msg_type, payload):
+        """game_state / player:* segment of _handle_message."""
+        handlers = {
+            'game_state': self._handle_game_state,
+            'player:stats_update': self._handle_stats_update,
+            'player:level_up': self._handle_level_up,
+            'player:loot': self._handle_loot,
+        }
+        handler = handlers.get(msg_type)
+        if handler is None:
+            return False
+        handler(payload)
+        return True
+
+    def _handle_rest_casting(self, msg_type, payload):
+        """rest_* / casting_start segment of _handle_message."""
+        if msg_type == 'combat:rest_start':
+            self.is_resting = True
             return True
-        if msg_type == 'combat:heal_applied':
-            self._handle_heal(payload)
-            # Healing skill completed — measure cast time
-            if (self._pending_skill_sid and self._pending_skill_time > 0
-                    and payload.get('casterId') == self.char_id):
-                self._record_cast_completion()
+        if msg_type in ('combat:rest_complete', 'combat:rest_interrupted'):
+            self.is_resting = False
             return True
-        if msg_type == 'combat:monster_died':
-            self._handle_monster_died(payload)
+        if msg_type == 'combat:casting_start':
+            self.is_casting = True
             return True
-        if msg_type == 'combat:monster_update':
-            self._handle_monster_update(payload)
+        return False
+
+    def _handle_travel_target(self, msg_type, payload):
+        """travel / target / error segment of _handle_message."""
+        if msg_type == 'combat:target_changed':
+            if payload.get('targetId'):
+                self.current_target = {'id': payload['targetId']}
             return True
-        if msg_type == 'combat:rewards':
-            self._handle_rewards(payload)
+        if msg_type == 'combat:target_fled':
+            self.current_target = None
+            self._target_attack_initiated = False
             return True
-        if msg_type == 'combat:player_died':
-            self._handle_player_died(payload)
+        if msg_type == 'travel_start':
+            return True  # Arrival is signalled by travel_complete; nothing to do yet.
+        if msg_type == 'travel_complete':
+            self._handle_travel_complete(payload)
             return True
-        if self._handle_session_restore(msg_type, payload):
+        if msg_type == 'error':
+            self._handle_error_message(payload)
             return True
         return False
 
@@ -444,24 +490,12 @@ class CharacterAgent:
         payload = data.get('payload', {})
         self.last_event_time = time.time()
 
-        if msg_type == 'game_state':
-            self._handle_game_state(payload)
-        elif msg_type == 'player:stats_update':
-            self._handle_stats_update(payload)
-        elif msg_type == 'player:level_up':
-            self._handle_level_up(payload)
-        elif msg_type == 'player:loot':
-            self._handle_loot(payload)
+        if self._handle_player_and_state(msg_type, payload):
+            pass
         elif self._handle_combat_lifecycle(msg_type, payload):
             pass
-        elif msg_type == 'combat:rest_start':
-            self.is_resting = True
-        elif msg_type == 'combat:rest_complete':
-            self.is_resting = False
-        elif msg_type == 'combat:rest_interrupted':
-            self.is_resting = False
-        elif msg_type == 'combat:casting_start':
-            self.is_casting = True
+        elif self._handle_rest_casting(msg_type, payload):
+            pass
         elif self._handle_casting_events(msg_type, payload):
             pass
         elif msg_type == 'combat:waiting':
@@ -474,18 +508,8 @@ class CharacterAgent:
             self.attackers = payload.get('attackers', [])
         elif msg_type == 'combat:threat_update':
             self._handle_threat_update(payload)
-        elif msg_type == 'combat:target_changed':
-            if payload.get('targetId'):
-                self.current_target = {'id': payload['targetId']}
-        elif msg_type == 'combat:target_fled':
-            self.current_target = None
-            self._target_attack_initiated = False
-        elif msg_type == 'travel_start':
-            pass  # Arrival is signalled by travel_complete; nothing to do yet.
-        elif msg_type == 'travel_complete':
-            self._handle_travel_complete(payload)
-        elif msg_type == 'error':
-            self._handle_error_message(payload)
+        elif self._handle_travel_target(msg_type, payload):
+            pass
         elif msg_type.startswith('party:'):
             self._handle_party_event(msg_type, payload)
         elif msg_type.startswith('whisper:'):
