@@ -19,6 +19,9 @@ MSG_COMBAT_STOP_ATTACK = 'combat:stop_attack'
 MSG_PARTY_LEAVE = 'party:leave'
 PATH_WORLD_MAP = '/api/world/map'
 PATH_CRAFTING_CRAFT = '/api/crafting/craft'
+MSG_START_TRAVEL = 'start_travel'
+MSG_RESPAWN = 'respawn'
+JSON_CONTENT_TYPE = 'application/json'
 
 
 class CharacterAgent:
@@ -282,7 +285,7 @@ class CharacterAgent:
             # the reconnect watcher retries with the character now alive.
             if self.is_dead and self.hp <= 0:
                 respawn_msg = json.dumps({
-                    'type': 'respawn',
+                    'type': MSG_RESPAWN,
                     'payload': {},
                     'timestamp': time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime())
                 })
@@ -337,7 +340,7 @@ class CharacterAgent:
         self.last_event_time = time.time()
 
         if msg_type == 'game_state':
-            await self._handle_game_state(payload)
+            self._handle_game_state(payload)
         elif msg_type == 'player:stats_update':
             self._handle_stats_update(payload)
         elif msg_type == 'player:level_up':
@@ -714,7 +717,7 @@ class CharacterAgent:
                 self.is_in_party = True
                 self.analytics.log(f"[{self.name}] Detected server-side party state — marked as partied")
 
-    async def _handle_game_state(self, payload: dict):
+    def _handle_game_state(self, payload: dict):
         """Full game state on connect — character, stats, zone, players."""
         char = payload.get('character', {})
 
@@ -1151,7 +1154,7 @@ class CharacterAgent:
         '''Travel to a zone.'''
         if zone_id and zone_id != self.current_zone_id:
             self.combat_state = 'TRAVELING'
-            await self.ws_send('start_travel', {'path': [zone_id]})
+            await self.ws_send(MSG_START_TRAVEL, {'path': [zone_id]})
             self._target_attack_initiated = False
             self.current_target = None
 
@@ -1159,7 +1162,7 @@ class CharacterAgent:
         '''Travel along a multi-hop path.'''
         if path:
             self.combat_state = 'TRAVELING'
-            await self.ws_send('start_travel', {'path': path})
+            await self.ws_send(MSG_START_TRAVEL, {'path': path})
             self._target_attack_initiated = False
             self.current_target = None
 
@@ -1170,7 +1173,7 @@ class CharacterAgent:
     
     
     async def respawn(self):
-        await self.ws_send('respawn', {})
+        await self.ws_send(MSG_RESPAWN, {})
 
     
     async def use_skill(self, skill_id=None, target_id=None, target_type='monster'):
@@ -1276,7 +1279,7 @@ class CharacterAgent:
             # and let reconnect watcher handle it — connect() sends respawn immediately
             # on the new WS connection.
             if self.ws and self.connected:
-                await self.ws_send('respawn', {})
+                await self.ws_send(MSG_RESPAWN, {})
                 # Wait for respawn to complete (up to 15s)
                 for _ in range(30):
                     await asyncio.sleep(0.5)
@@ -1561,7 +1564,7 @@ class CharacterAgent:
             # Don't spam — dynamic respawn interval based on server response
             if time.time() - self._last_respawn_time > self._get_respawn_interval():
                 self._last_respawn_time = time.time()
-                await self.ws_send('respawn', {})
+                await self.ws_send(MSG_RESPAWN, {})
             return True
         return False
 
@@ -2230,7 +2233,6 @@ class CharacterAgent:
         # Lazily init WorldData for multi-hop pathfinding
         if self.world is None:
             try:
-                from grimeage_agent import WorldData
                 self.world = WorldData(self.rest)
                 self.world.load()
             except Exception as e:
@@ -2242,11 +2244,11 @@ class CharacterAgent:
                 next_hop = path[1]  # First step from current position
                 if len(path) > 2:
                     self.analytics.log(f"[{self.name}] Multi-hop travel: {self.current_zone_id} → {next_hop} ({len(path)-1} hops to {target})")
-                await self.ws_send('start_travel', {'path': [next_hop]})
+                await self.ws_send(MSG_START_TRAVEL, {'path': [next_hop]})
                 return
         # Fallback: direct single-hop travel
         self.analytics.log(f"[{self.name}] Direct travel to {target}...")
-        await self.ws_send('start_travel', {'path': [target]})
+        await self.ws_send(MSG_START_TRAVEL, {'path': [target]})
 
     async def _recover_before_combat(self) -> bool:
         """Critical-start recovery: rest/regen to safe HP/MP before engaging combat.
@@ -2560,6 +2562,58 @@ class CharacterAgent:
             self.analytics.track_error(self.name, f'find better zone: {e}')
             self._failed_seed_count = 0  # Reset to avoid infinite retries on error
 
+    async def _travel_direct_149(self):
+        """Direct single-hop escape to zone 149 (Gludios) from town.
+
+        Extracted (deduped) from the two town-backoff blocks in
+        _find_and_travel_hunting_zone. Sends a DIRECT hop, never BFS:
+        BFS may route through a broken intermediate hop, and the WS
+        error handler would then blacklist 149 (the target) instead of
+        the failed hop. Blacklists 149 HERE (the WS handler reads
+        _hunting_zone_id after it is cleared, so it cannot). Returns
+        True when the escape was attempted.
+        """
+        if 149 in self._zone_travel_blacklist:
+            return False
+        try:
+            if self.world is None:
+                self.world = WorldData(self.rest)
+                self.world.load()
+            self.analytics.log(f"[{self.name}] Town backoff active — attempting DIRECT zone 149 escape")
+            self._hunting_zone_id = 149
+            if self.is_autofarming:
+                await self.ws_send(MSG_COMBAT_TOGGLE_AUTOFARM, {})
+                self.is_autofarming = False
+                await asyncio.sleep(0.3)
+            await self.ws_send(MSG_START_TRAVEL, {'path': [149]})
+            self.combat_state = 'TRAVELING'
+            self._travel_timeout = time.time() + 90.0
+            self._travel_sent_at = time.time()
+            self._zone_at_travel_start = self.current_zone_id
+            self._target_attack_initiated = False
+            self.current_target = None
+            self._hunting_zone_id = None
+            self._zone_travel_blacklist.add(149)
+            return True
+        except Exception:
+            self._zone_travel_blacklist.add(149)
+            return False
+
+    async def _town_backoff_guard(self):
+        """Zone-1 town-backoff early-outs (extracted). Returns True when
+        the caller must return without searching for a hunting zone."""
+        if self.current_zone_id == 1 and getattr(self, '_town_auto_backoff', 0) > time.time():
+            await self._travel_direct_149()
+            if not self.is_autofarming and not getattr(self, '_town_autofarm_attempted', False):
+                self._town_autofarm_attempted = True
+                if not self.is_dead:
+                    await self.ws_send(MSG_COMBAT_TOGGLE_AUTOFARM, {})
+                    self.is_autofarming = True
+                    remaining = getattr(self, '_town_auto_backoff', 120) - time.time()
+                    self.analytics.log(f"[{self.name}] Auto-farm enabled in zone 1 — waiting out {remaining:.0f}s town backoff")
+            return True
+        return False
+
     async def _find_and_travel_hunting_zone(self):
         '''Fetch zone map from REST and travel to best zone for level.
         Used when character connects in town with no known hunting zone.
@@ -2569,108 +2623,8 @@ class CharacterAgent:
         causing the guard to silently skip zone validation. The inner early-exit
         at "Already in valid hunting zone" does the actual type check, so the
         outer guard is removed.'''
-        # Town auto-farm backoff: if we're stuck in zone 1 and auto-farming,
-        # don't waste time searching for hunting zones we can't reach.
-        # Travel from zone 1 often fails even for directly-connected zones
-        # (server-side respawn state or zone-level restrictions). Instead of
-        # looping on failed travel attempts for the entire test window,
-        # auto-farm in town where the character stays productive.
-        if (self.current_zone_id == 1
-                and getattr(self, '_town_auto_backoff', 0) > time.time()
-                and self.is_autofarming):
-            # Zone 149 routing override: before settling into 120s of town farming,
-            # try to escape through Gludios city. Zone 149 is multi-hop reachable
-            # from zone 1 and connects to Lv21-24 hunting grounds (e.g., 64188).
-            # Dead-at-connect Lv23+ characters are stuck in zone 1 with all directly-
-            # connected hunting grounds too low for their level and broken server-side
-            # routing. Zone 149 is the only working escape path.
-            if 149 not in self._zone_travel_blacklist:
-                try:
-                    if self.world is None:
-                        from grimeage_agent import WorldData
-                        self.world = WorldData(self.rest)
-                        self.world.load()
-                    self.analytics.log(f"[{self.name}] Town backoff active — attempting DIRECT zone 149 escape before farming")
-                    self._hunting_zone_id = 149
-                    if self.is_autofarming:
-                        await self.ws_send(MSG_COMBAT_TOGGLE_AUTOFARM, {})
-                        self.is_autofarming = False
-                        await asyncio.sleep(0.3)
-                    # ⚠️ CRITICAL: Send DIRECT single-hop to 149, NOT via BFS path.
-                    # _travel_to_hunting_zone → _send_next_travel_hop uses BFS which may
-                    # route through a broken intermediate hop (e.g., 1→44280 doesn't exist).
-                    # The error handler then blacklists 149 (the target) instead of the
-                    # failed hop, permanently blocking future escape attempts even though
-                    # 1→149 might have worked as a single hop. Direct single-hop avoids this.
-                    await self.ws_send('start_travel', {'path': [149]})
-                    self.combat_state = 'TRAVELING'
-                    self._travel_timeout = time.time() + 90.0
-                    self._travel_sent_at = time.time()
-                    self._zone_at_travel_start = self.current_zone_id
-                    self._target_attack_initiated = False
-                    self.current_target = None
-                    self._hunting_zone_id = None
-                    # ⚠️ CRITICAL: 149 must be blacklisted HERE, not in the WS
-                    # error handler (which runs async and reads _hunting_zone_id
-                    # after we've already cleared it to None). Without this,
-                    # 149 is never blacklisted and the escape retries on every tick.
-                    self._zone_travel_blacklist.add(149)
-                    return
-                except Exception:
-                    pass
-                self._zone_travel_blacklist.add(149)
+        if await self._town_backoff_guard():
             return
-        # In zone 1 with town backoff active but NOT auto-farming? Try zone 149
-        # escape first (same as above — may be the first call after respawn when
-        # auto-farm hasn't been toggled yet). If 149 fails or is blacklisted,
-        # activate auto-farm and wait out the 120s backoff.
-        # ⚠️ CRITICAL: combat:stopped WS event resets is_autofarming to False,
-        # which causes this branch to re-enter on every tick and re-attempt
-        # zone 149 escape (even though 149 is blacklisted). Track we've already
-        # gone through this and skip re-entry when is_autofarming is False due
-        # to the race condition from combat:stopped.
-        if self.current_zone_id == 1 and getattr(self, '_town_auto_backoff', 0) > time.time():
-            if 149 not in self._zone_travel_blacklist:
-                try:
-                    if self.world is None:
-                        from grimeage_agent import WorldData
-                        self.world = WorldData(self.rest)
-                        self.world.load()
-                    self.analytics.log(f"[{self.name}] Town backoff active (no auto-farm) — attempting DIRECT zone 149 escape")
-                    self._hunting_zone_id = 149
-                    # ⚠️ CRITICAL: Send DIRECT single-hop to 149, NOT via BFS path.
-                    # Same reasoning as the auto-farming block above — BFS may route
-                    # through a broken intermediate hop that doesn't actually exist.
-                    await self.ws_send('start_travel', {'path': [149]})
-                    self.combat_state = 'TRAVELING'
-                    self._travel_timeout = time.time() + 90.0
-                    self._travel_sent_at = time.time()
-                    self._zone_at_travel_start = self.current_zone_id
-                    self._target_attack_initiated = False
-                    self.current_target = None
-                    self._hunting_zone_id = None
-                    # ⚠️ CRITICAL: 149 must be blacklisted HERE, not in the WS
-                    # error handler (which runs async and reads _hunting_zone_id
-                    # after we've already cleared it to None). Without this,
-                    # 149 is never blacklisted and the escape retries on every tick.
-                    self._zone_travel_blacklist.add(149)
-                    return
-                except Exception:
-                    pass
-                self._zone_travel_blacklist.add(149)
-            # Only re-enable auto-farm if we haven't already been through
-            # the 149 escape attempt AND auto-farm cycle. combat:stopped
-            # resets is_autofarming asynchronously, causing an infinite
-            # retry loop: enable auto-farm → combat:stopped → re-enter →
-            # try 149 (blacklisted) → enable auto-farm → combat:stopped.
-            # The _town_autofarm_attempted flag breaks this loop.
-            if not getattr(self, '_town_autofarm_attempted', False):
-                self._town_autofarm_attempted = True
-                if not self.is_autofarming and not self.is_dead:
-                    await self.ws_send(MSG_COMBAT_TOGGLE_AUTOFARM, {})
-                    self.is_autofarming = True
-                    self.analytics.log(f"[{self.name}] Auto-farm enabled in zone 1 — waiting out {getattr(self, '_town_auto_backoff', 120) - time.time():.0f}s town backoff")
-            return  # Skip zone search entirely while town backoff is active
         self.analytics.log(f"[{self.name}] Finding hunting zone for Lv{self.level}...")
         try:
             # Prefer the CACHED map (self._cached_map) — /api/world/map is slow
@@ -2810,7 +2764,6 @@ class CharacterAgent:
                     if self.current_zone_id == 1 and 149 not in self._zone_travel_blacklist:
                         try:
                             if self.world is None:
-                                from grimeage_agent import WorldData
                                 self.world = WorldData(self.rest)
                                 self.world.load()
                             if self.world and self.world._loaded:
@@ -2915,7 +2868,6 @@ class CharacterAgent:
                     # multi-hop travel — it's the zone SELECTION that was missing multi-hop.
                     if self.world is None:
                         try:
-                            from grimeage_agent import WorldData
                             self.world = WorldData(self.rest)
                             self.world.load()
                         except Exception as e:
