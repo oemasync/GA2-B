@@ -31,6 +31,7 @@ Gold telemetry: ~/.hermes/grimeage_data.db gold_history (1 row/char/cycle).
 Watchdog: gr2-watchdog.py (15-min cron, silent unless degraded).
 """
 import sys
+
 sys.stdout.reconfigure(line_buffering=True)
 import asyncio
 import json
@@ -44,8 +45,15 @@ for _p in (_SCRIPT_DIR, '/home/hindsight', os.path.expanduser('~/.hermes/scripts
     if _p not in sys.path and os.path.isdir(_p):
         sys.path.insert(0, _p)
 
-from grimeage_agent import (RestClient, Analytics, ACCOUNT_EMAIL, ACCOUNT_PASSWORD,
-                            CHARACTERS, CharacterAgent, init_db)
+from grimeage_agent import (
+    ACCOUNT_EMAIL,
+    ACCOUNT_PASSWORD,
+    CHARACTERS,
+    Analytics,
+    CharacterAgent,
+    RestClient,
+    init_db,
+)
 
 PID_FILE = os.path.expanduser('~/.hermes/gr2-autofarm-supervisor.pid')
 LOG_FILE = os.path.expanduser('~/.hermes/gr2-autofarm-supervisor.log')
@@ -565,6 +573,7 @@ def _gold_db():
     try:
         if _gold_db_conn is None:
             import sqlite3
+
             from ga_config import DB_PATH
             _gold_db_conn = sqlite3.connect(DB_PATH, timeout=5)
             _gold_db_conn.execute(
