@@ -1,5 +1,7 @@
 """Module ga_world — extracted from grimeage_agent.py (behavior-preserving split)."""
 from typing import NamedTuple
+
+
 class ZoneInfo(NamedTuple):
     id: int
     name: str

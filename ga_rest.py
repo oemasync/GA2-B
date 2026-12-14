@@ -1,8 +1,9 @@
 """Module ga_rest — extracted from grimeage_agent.py (behavior-preserving split)."""
 import json
-import urllib.request as urllib
 import ssl
+import urllib.request as urllib
 from urllib.error import HTTPError
+
 from ga_config import BASE
 
 

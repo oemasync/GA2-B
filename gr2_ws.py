@@ -1,8 +1,10 @@
 """gr2_ws — WebSocket travel command."""
-import json
 import asyncio
+import json
 import time
+
 from gr2_config import WS_BASE
+
 
 # === WS COMMAND ===
 async def ws_travel(token, char_id, target_zone):

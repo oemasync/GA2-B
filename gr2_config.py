@@ -1,5 +1,6 @@
 """gr2_config — credentials, API endpoints, paths, and shared imports."""
 import os
+
 # === CONFIG ===
 # Credentials loaded in priority order:
 # 1. GR2_EMAIL / GR2_PASSWORD environment variables

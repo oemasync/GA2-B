@@ -1,8 +1,9 @@
 """gr2_state — State class: login, world graph, zone/gear reasoning."""
 from collections import deque
-from gr2_config import CREDENTIALS
-from gr2_data import PROGRESSION, WEAPON_TREE, ARMOR_TREE
+
 from gr2_api import api_get, api_post
+from gr2_config import CREDENTIALS
+from gr2_data import ARMOR_TREE, PROGRESSION, WEAPON_TREE
 
 
 # === STATE ===

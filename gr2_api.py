@@ -1,6 +1,7 @@
 """gr2_api — REST helpers for the GrimeAge2 API."""
 import json
 import urllib.request
+
 from gr2_config import API_BASE
 
 JSON_CONTENT_TYPE = 'application/json'
