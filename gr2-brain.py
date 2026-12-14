@@ -581,85 +581,73 @@ def _auction_house(state, chars):
     _ah_collect_pickups(state, chars)
 
 
-def _crafting_materials(state, chars):
-    # 2d. CRAFTING & MATERIALS
-    # ─────────────────────────────────────────────────
-    state.log("")
-    state.log("═" * 50)
-    state.log("CRAFTING & MATERIALS")
-    state.log("─" * 50)
-
-    # Scan materials per character
-    for c in chars:
-        cid = c['id']
-        cname = c['name']
-        cgold = c.get('gold', 0)
-        bag = c.get('_inv', {}).get('bag', [])
-
-        # Count materials in this character's bag
-        mats = {}
-        for item in bag:
-            iname = item.get('itemName', '')
-            qty = item.get('quantity', 1)
-            if iname in MATERIAL_NAMES:
-                mats[iname] = mats.get(iname, 0) + qty
-
-        if not mats:
+def _try_craft_material(state, cid, cgold, mats):
+    """Try recipes in order; at most one craft attempt (original break)."""
+    for recipe in MATERIAL_RECIPES:
+        rname = recipe['name']
+        iname = recipe['input']
+        iqty = recipe['input_qty']
+        cost = recipe['cost']
+        have = mats.get(iname, 0)
+        can_craft = have // iqty
+        if can_craft < 1 or cgold < cost:
             continue
+        if iname == 'Iron Ore' and have - iqty < 20:
+            continue  # Keep a reserve of Iron Ore
+        state.log(f"     🔧 Crafting {rname} ({iname} {iqty}→{rname}, {cost:,}g)")
+        try:
+            result = api_post('/api/crafting/craft',
+                {"characterId": cid, "recipeId": recipe['recipeId'], "quantity": 1},
+                state.token)
+            if result.get('resultItemId') or result.get('status') == 'ok':
+                state.log(f"        ✅ Crafted {result.get('resultItemName', rname)}! (gold: {result.get('newGold', '?')})")
+                mats[iname] = mats.get(iname, 0) - iqty
+                cgold -= cost
+            else:
+                state.log(f"        ❌ {json.dumps(result)}")
+        except urllib.request.HTTPError as e:
+            body = e.read().decode()[:200]
+            state.log(f"        ❌ {e.code} {body}")
+        return cgold  # 1 craft per char per cycle
+    return cgold
 
-        c['_mats'] = mats
-        mat_list = [f"{v}× {k}" for k, v in sorted(mats.items(), key=lambda x: -x[1])]
-        state.log(f"  📦 {cname}: {', '.join(mat_list)}")
 
-        # Auto-craft base materials
-        for recipe in MATERIAL_RECIPES:
-            rname = recipe['name']
-            iname = recipe['input']
-            iqty = recipe['input_qty']
-            cost = recipe['cost']
-            have = mats.get(iname, 0)
-            can_craft = have // iqty
+def _scan_and_craft_char(state, c):
+    cid = c['id']
+    cname = c['name']
+    cgold = c.get('gold', 0)
+    bag = c.get('_inv', {}).get('bag', [])
+    mats = {}
+    for item in bag:
+        iname = item.get('itemName', '')
+        if iname in MATERIAL_NAMES:
+            mats[iname] = mats.get(iname, 0) + item.get('quantity', 1)
+    if not mats:
+        return
+    c['_mats'] = mats
+    mat_list = [f"{v}× {k}" for k, v in sorted(mats.items(), key=lambda x: -x[1])]
+    state.log(f"  📦 {cname}: {', '.join(mat_list)}")
+    _try_craft_material(state, cid, cgold, mats)
 
-            if can_craft >= 1 and cgold >= cost:
-                # Don't craft if it would empty all of a useful base mat
-                if iname == 'Iron Ore' and have - iqty < 20:
-                    continue  # Keep a reserve of Iron Ore
 
-                state.log(f"     🔧 Crafting {rname} ({iname} {iqty}→{rname}, {cost:,}g)")
-                try:
-                    result = api_post('/api/crafting/craft',
-                        {"characterId": cid, "recipeId": recipe['recipeId'], "quantity": 1},
-                        state.token)
-                    if result.get('resultItemId') or result.get('status') == 'ok':
-                        state.log(f"        ✅ Crafted {result.get('resultItemName', rname)}! (gold: {result.get('newGold', '?')})")
-                        mats[iname] = mats.get(iname, 0) - iqty
-                        cgold -= cost
-                    else:
-                        state.log(f"        ❌ {json.dumps(result)}")
-                except urllib.request.HTTPError as e:
-                    body = e.read().decode()[:200]
-                    state.log(f"        ❌ {e.code} {body}")
-                break  # 1 craft per char per cycle
-
-    # Show account-wide material totals
+def _crafting_totals(state, chars):
     all_mats = {}
     for c in chars:
         for iname, qty in c.get('_mats', {}).items():
             all_mats[iname] = all_mats.get(iname, 0) + qty
-
     if all_mats:
         state.log("  ─")
         items_str = " | ".join([f"{k}: {v}" for k, v in sorted(all_mats.items(), key=lambda x: -x[1])])
         state.log(f"  📊 Account total: {items_str}")
+    return all_mats
 
-    # Gear crafting readiness for each character
+
+def _gear_crafting_readiness(state, chars, all_mats):
     state.log("  ─")
     for c in chars:
         cls = c.get('class', '?')
         cname = c['name']
         cgold = c.get('gold', 0)
-        all_c_mats = dict(all_mats)  # account-wide for warehouse-enabled crafting
-
         for recipe in GEAR_RECIPES.get(cls, []):
             rname = recipe['name']
             rcost = recipe['cost']
@@ -668,25 +656,32 @@ def _crafting_materials(state, chars):
             if isinstance(stat_info, int):
                 key = 'M.Atk' if 'matk' in recipe else 'P.Atk'
                 stat_info = f"{key} {stat_info}"
-
-            # Check if mats are available (account-wide, assuming warehouse)
             missing = []
             for mat_name, mat_qty in needed.items():
-                avail = all_c_mats.get(mat_name, 0)
+                avail = all_mats.get(mat_name, 0)
                 if avail < mat_qty:
                     missing.append(f"{mat_name} {avail}/{mat_qty}")
-
             if not missing and cgold >= rcost:
                 state.log(f"  ✅ {cname}: «{rname}» ({stat_info}) — {rcost:,}g — ALL MATS READY, craft when in city!")
             elif not missing:
                 state.log(f"  🟡 {cname}: «{rname}» ({stat_info}) — mats ready, need {rcost-cgold:,}g more gold")
             else:
-                # Show highest completion
-                pcts = []
-                for mat_name, mat_qty in needed.items():
-                    avail = all_c_mats.get(mat_name, 0)
-                    pcts.append(f"{mat_name} {avail}/{mat_qty}")
                 state.log(f"  🔘 {cname}: «{rname}» ({stat_info}) — missing: {', '.join(missing)}")
+
+
+def _crafting_materials(state, chars):
+    # 2d. CRAFTING & MATERIALS
+    # ─────────────────────────────────────────────────
+    state.log("")
+    state.log("═" * 50)
+    state.log("CRAFTING & MATERIALS")
+    state.log("─" * 50)
+
+    for c in chars:
+        _scan_and_craft_char(state, c)
+
+    all_mats = _crafting_totals(state, chars)
+    _gear_crafting_readiness(state, chars, all_mats)
 
     if not any(c.get('_mats') for c in chars):
         state.log("  No crafting materials found (keep farming!)")
