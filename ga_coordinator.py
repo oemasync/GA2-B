@@ -222,14 +222,17 @@ class AgentCoordinator:
             agent.is_in_party = False
             agent.party_members = {}
 
-    def _pick_party_zone(self, sorted_ids):
-        """Common hunting-zone choice for _coord_reseed (extracted)."""
+    def _party_min_level(self, sorted_ids):
+        """Lowest level among connected party members, else None."""
         min_level = None
         for cid in sorted_ids:
             agent = self.chars[cid]
             if agent.connected and agent.level:
                 min_level = agent.level if min_level is None else min(agent.level, min_level)
-        target_zone = None
+        return min_level
+
+    def _party_zone_valid_hunting(self, sorted_ids, min_level):
+        """First connected member's hunting-ground zone fitting min_level."""
         for cid in sorted_ids:
             agent = self.chars[cid]
             if not agent.connected:
@@ -239,28 +242,40 @@ class AgentCoordinator:
             if (hz and zi and zi.zone_type == 'hunting_ground'
                     and min_level is not None
                     and zi.level_min <= min_level <= zi.level_max):
-                target_zone = hz
-                break
+                return hz
+        return None
+
+    def _party_zone_current_nonc_city(self, sorted_ids):
+        """First connected member's current non-city zone, else None."""
+        for cid in sorted_ids:
+            agent = self.chars[cid]
+            if agent.connected and agent.current_zone_id != 1:
+                zi = self.world.zones.get(agent.current_zone_id)
+                if zi and zi.zone_type != 'city':
+                    return agent.current_zone_id
+        return None
+
+    def _party_zone_log_and_assign(self, sorted_ids, target_zone):
+        """Log the picked zone, then assign it to all connected members."""
+        if not target_zone:
+            self.analytics.log('⚠️ No reachable hunting zone found — staying put')
+            return
+        zi = self.world.zones.get(target_zone)
+        self.analytics.log(f'📍 Party hunting zone: {target_zone} ({zi.name if zi else "?"})')
+        for cid in sorted_ids:
+            agent = self.chars[cid]
+            if agent.connected:
+                agent._hunting_zone_id = target_zone
+
+    def _pick_party_zone(self, sorted_ids):
+        """Common hunting-zone choice for _coord_reseed (extracted)."""
+        min_level = self._party_min_level(sorted_ids)
+        target_zone = self._party_zone_valid_hunting(sorted_ids, min_level)
         if not target_zone:
             target_zone = self._pick_common_hunting_zone(sorted_ids, min_level)
         if not target_zone:
-            for cid in sorted_ids:
-                agent = self.chars[cid]
-                if agent.connected and agent.current_zone_id != 1:
-                    zi = self.world.zones.get(agent.current_zone_id)
-                    if zi and zi.zone_type != 'city':
-                        target_zone = agent.current_zone_id
-                        break
-        if not target_zone:
-            self.analytics.log('⚠️ No reachable hunting zone found — staying put')
-        else:
-            zi = self.world.zones.get(target_zone)
-            self.analytics.log(f'📍 Party hunting zone: {target_zone} ({zi.name if zi else "?"})')
-        if target_zone:
-            for cid in sorted_ids:
-                agent = self.chars[cid]
-                if agent.connected:
-                    agent._hunting_zone_id = target_zone
+            target_zone = self._party_zone_current_nonc_city(sorted_ids)
+        self._party_zone_log_and_assign(sorted_ids, target_zone)
         return target_zone
 
     async def _converge_on_zone(self, sorted_ids, target_zone):
@@ -521,19 +536,17 @@ class AgentCoordinator:
                 continue
             # Refresh stats
             stats = agent.fetch_stats()
-            if stats:
-                # Check if zone needs updating
-                if agent.current_zone_id and agent.level:
-                    # Get zones directly connected to current zone
-                    nearby = self.world.get_nearby_zones(agent.current_zone_id, max_hops=1)
-                    if not nearby:
-                        continue
-                    connected_ids = set(nearby.keys())
-                    # Filter best zones to only directly reachable ones
-                    best_all = self.world.find_best_zones(agent.level, 'hunting_ground', 10)
-                    reachable_best = [z for z in best_all if z['id'] in connected_ids]
-                    if reachable_best and reachable_best[0]['id'] != agent.current_zone_id:
-                        self.analytics.log(f'[{agent.name}] Better zone available: {reachable_best[0]["id"]} (currently {agent.current_zone_id})')
+            if stats and agent.current_zone_id and agent.level:
+                # Get zones directly connected to current zone
+                nearby = self.world.get_nearby_zones(agent.current_zone_id, max_hops=1)
+                if not nearby:
+                    continue
+                connected_ids = set(nearby.keys())
+                # Filter best zones to only directly reachable ones
+                best_all = self.world.find_best_zones(agent.level, 'hunting_ground', 10)
+                reachable_best = [z for z in best_all if z['id'] in connected_ids]
+                if reachable_best and reachable_best[0]['id'] != agent.current_zone_id:
+                    self.analytics.log(f'[{agent.name}] Better zone available: {reachable_best[0]["id"]} (currently {agent.current_zone_id})')
 
     async def stop(self):
         '''Graceful shutdown.'''
