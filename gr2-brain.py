@@ -931,6 +931,7 @@ def _party_quest(state, chars):
     party_quest_stage = None
     for c in chars:
         cid = c['id']
+        cname = c.get('name', f'#{cid}')
         try:
             active = api_get(f'/api/quests/active?characterId={cid}', state.token)
             for entry in active:
