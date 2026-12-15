@@ -19,6 +19,11 @@ class AgentCoordinator:
     - Finds optimal farming zones
     - Manages health & safety
     - Reports periodically
+
+    DIAGNOSTIC NOTE: `analytics` is typed Optional but always injected
+    with a real Analytics instance at runtime (see __init__); the type
+    checkers' "not a known attribute of None" warnings on
+    `self.analytics.log(...)` call sites are known noise here.
     """
     
     def __init__(self):
@@ -67,7 +72,7 @@ class AgentCoordinator:
             await asyncio.sleep(1)
 
         # Link partner references for cross-character awareness
-        for cid, agent in self.chars.items():
+        for agent in self.chars.values():
             partners = {ocid: oa for ocid, oa in self.chars.items() if ocid != cid}
             agent.link_partner_agents(partners)
 
@@ -83,12 +88,12 @@ class AgentCoordinator:
         '''First-time setup: seed monsters, form party, enable combat.'''
         self.analytics.log('📋 Initial assessment...')
         # Wait for all characters to be ready
-        for cid, agent in self.chars.items():
+        for agent in self.chars.values():
             if not agent.connected:
                 self.analytics.log(f'  ⏳ Waiting for {agent.name}...')
 
         # Log initial levels and gold
-        for cid, agent in self.chars.items():
+        for agent in self.chars.values():
             self.analytics.log(f'  [{agent.name}] Lv{agent.level} | {agent.gold} gold | Zone {agent.current_zone_id}')
             self.analytics.track_rewards(cid, 0, agent.gold)
 
@@ -148,7 +153,7 @@ class AgentCoordinator:
         '''Ensure all characters are alive and healthy.
         When combat AI is running, it handles rest/respawn itself.
         This is a safety net for edge cases.'''
-        for cid, agent in self.chars.items():
+        for agent in self.chars.values():
             if not agent.connected:
                 continue
             # Respawn if dead and no combat AI running
@@ -162,7 +167,7 @@ class AgentCoordinator:
         all_low = True
         stale_target = None
 
-        for cid, agent in self.chars.items():
+        for agent in self.chars.values():
             if not agent.connected:
                 continue
             agent._clean_monsters()
@@ -207,7 +212,7 @@ class AgentCoordinator:
 
     async def _disband_party(self, sorted_ids):
         """Steps 1-2 of _coord_reseed: disable combat, disband party."""
-        for cid, agent in self.chars.items():
+        for agent in self.chars.values():
             if agent.combat_enabled:
                 agent.disable_combat()
         for cid in sorted_ids[1:]:
@@ -219,7 +224,7 @@ class AgentCoordinator:
         if leader.connected and leader.is_in_party:
             await leader.ws_send('party:leave', {})
             await asyncio.sleep(2)
-        for cid, agent in self.chars.items():
+        for agent in self.chars.values():
             agent.is_in_party = False
             agent.party_members = {}
 
@@ -348,7 +353,7 @@ class AgentCoordinator:
         await asyncio.sleep(2)
         await self._ensure_party()
         await asyncio.sleep(2)
-        for cid, agent in self.chars.items():
+        for agent in self.chars.values():
             if agent.connected and not agent.combat_enabled:
                 await agent.enable_combat()
         self.analytics.log('✅ Coordinated reseed complete')
@@ -532,7 +537,7 @@ class AgentCoordinator:
     def _progression_check(self):
         '''Check gear, zones, and suggest improvements.
         Only recommends directly-reachable zones (server only supports single-hop travel).'''
-        for cid, agent in self.chars.items():
+        for agent in self.chars.values():
             if not agent.connected:
                 continue
             # Refresh stats
@@ -556,14 +561,14 @@ class AgentCoordinator:
         if self._main_loop_task and not self._main_loop_task.done():
             self._main_loop_task.cancel()
             self._main_loop_task = None
-        for cid, agent in self.chars.items():
+        for agent in self.chars.values():
             await agent.disconnect()
         self.analytics.log('✅ AgentCoordinator stopped')
 
     
     def cmd_zones(self):
         '''Show zone recommendations for all chars.'''
-        for cid, agent in self.chars.items():
+        for agent in self.chars.values():
             if agent.level:
                 best = self.world.find_best_zones(agent.level, 'hunting_ground', 3)
                 if best:
@@ -608,7 +613,7 @@ class AgentCoordinator:
 
     def cmd_rest_config(self, hp_pct=None, mp_pct=None):
         '''Configure auto-rest for all characters.'''
-        for cid, agent in self.chars.items():
+        for agent in self.chars.values():
             if hp_pct is not None:
                 agent.rest_hp_threshold = hp_pct / 100.0
             if mp_pct is not None:
@@ -707,7 +712,7 @@ class AgentCoordinator:
 
     def cmd_combat_status(self):
         '''Show combat AI status for all characters.'''
-        for cid, agent in self.chars.items():
+        for agent in self.chars.values():
             state = agent.combat_state if agent.combat_enabled else 'DISABLED'
             self.analytics.log(f'[{agent.name}] Combat: {state} | HP:{agent.hp}/{agent.max_hp} MP:{agent.mp}/{agent.max_mp}')
 

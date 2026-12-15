@@ -32,7 +32,7 @@ def _service_issue():
     """Issue string if the supervisor service is not active, else None."""
     try:
         out = subprocess.run(['systemctl', 'is-active', 'gr2-autofarm-supervisor.service'],
-                             capture_output=True, text=True, timeout=15)
+                             capture_output=True, text=True, timeout=15, check=False)
         if out.stdout.strip() != 'active':
             return f'⚠️ gr2-autofarm-supervisor.service is {out.stdout.strip() or "unknown"}!'
     except Exception as e:

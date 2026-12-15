@@ -39,7 +39,9 @@ class CharacterAgent:
     # Class-level global zone productivity tracking — shared across ALL instances.
     # Records {zone_id: timestamp} for zones that have had monsters recently.
     # Used by zone selection to prefer active zones over empty ones.
-    _global_zone_productivity = {}
+    # RUF012: the shared mutable default is intentional — one map for the
+    # whole process, mutated in place; not a per-class copy hazard.
+    _global_zone_productivity: dict = {}  # noqa: RUF012
     
     def _init_events_state(self):
         # Async events for coordinator synchronization (no dumb delays)
@@ -3002,7 +3004,7 @@ class CharacterAgent:
         """Get the tank's current target for focus fire."""
         if not self.partner_agents:
             return None
-        for cid, agent in self.partner_agents.items():
+        for agent in self.partner_agents.values():
             if agent.role == 'tank' and agent.current_target:
                 return agent.current_target
         return None
@@ -3964,7 +3966,8 @@ class CharacterAgent:
                         if isinstance(res, dict) and res.get('status'):
                             claimed += 1
                             self.analytics.log(f"[{self.name}] ✅ quest {action}: {q.get('name')}")
-                    except Exception:
+                    except Exception as e:
+                        self.analytics.log(f"[{self.name}] quest {action} failed: {e}")
                         continue
             return claimed
         except Exception as e:

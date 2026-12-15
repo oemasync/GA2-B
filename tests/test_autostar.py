@@ -8,7 +8,7 @@ persistence, opt-out env vars, and the never-raise guarantee.
 import json
 import sys
 import threading
-import unittest.mock as mock
+from unittest import mock
 from pathlib import Path
 
 import pytest

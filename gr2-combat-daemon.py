@@ -37,8 +37,13 @@ def _write_pid_file(path, pid):
 
 
 def _open_log_file(path):
-    """Synchronous append-open; call via asyncio.to_thread from async code."""
-    fh = open(path, 'a')
+    """Synchronous append-open; call via asyncio.to_thread from async code.
+
+    The handle is intentionally long-lived (assigned to sys.stdout for
+    the daemon's lifetime); SIM115's context-manager suggestion does
+    not apply — closing it would kill daemon logging.
+    """
+    fh = open(path, 'a')  # noqa: SIM115
     fh.reconfigure(line_buffering=True)  # flush every line — block buffering hides logs until 8KB
     return fh
 

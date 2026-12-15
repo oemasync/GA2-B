@@ -313,12 +313,12 @@ def test_talisman_craft_slot_not_unlocked():
 # --- _auto_craft_best_weapon ---------------------------------
 
 def test_weapon_craft_skips_below_floor():
-    a, rest = _agent(gold=100000)  # below 400k floor
+    a, _rest = _agent(gold=100000)  # below 400k floor
     assert a._auto_craft_best_weapon() == 0
 
 
 def test_weapon_craft_skips_if_already_equipped():
-    a, rest = _agent(char_class='warlord', gold=500000)
+    a, _rest = _agent(char_class='warlord', gold=500000)
     a.equipped_gear = [{'itemName': 'Mithril Greatsword'}]
     assert a._auto_craft_best_weapon() == 0
 

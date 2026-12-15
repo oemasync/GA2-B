@@ -821,7 +821,7 @@ async def _execute_zone_travel(state, travels):
                 print(f"  ⏳ {len(travels)-1} more character(s) queued for travel next cycles")
                 sys.stdout.flush()
         else:
-            print("")
+            print()
 
         # ─────────────────────────────────────────────────
 

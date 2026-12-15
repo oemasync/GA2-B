@@ -407,14 +407,14 @@ async def _pause_and_resume(rest, victim):
     """Pause victim farmer briefly; returns (was_paused, logmsg)."""
     if victim is None:
         return False, None
-    ok, msg = await toggle_af(rest, victim, CHARACTERS[victim], on=False)
+    _ok, msg = await toggle_af(rest, victim, CHARACTERS[victim], on=False)
     await asyncio.sleep(2)
     return True, f'{CHARACTERS[victim]["name"]}:pause:{msg}'
 
 
 async def _resume_victim(rest, victim):
     if victim is not None and rest_af(rest, victim) is not True:
-        ok, msg = await toggle_af(rest, victim, CHARACTERS[victim], on=True)
+        _ok, msg = await toggle_af(rest, victim, CHARACTERS[victim], on=True)
         await asyncio.sleep(2)
         return f'{CHARACTERS[victim]["name"]}:resume:{msg}'
     return None
@@ -423,11 +423,11 @@ async def _resume_victim(rest, victim):
 async def _travel_and_af_on(rest, cid, cfg, zone, label='travel'):
     """Travel to zone then toggle AF on while slot is free; returns log lines."""
     lines = []
-    ok, msg = await travel_to_zone(rest, cid, cfg, zone)
+    _ok, msg = await travel_to_zone(rest, cid, cfg, zone)
     lines.append(f'{cfg["name"]}:{label}:{msg}')
     await asyncio.sleep(2)
     if rest_af(rest, cid) is not True:
-        ok, msg = await toggle_af(rest, cid, cfg, on=True)
+        _ok, msg = await toggle_af(rest, cid, cfg, on=True)
         lines.append(f'{cfg["name"]}:af:{msg}')
         await asyncio.sleep(2)
     return lines
@@ -440,11 +440,11 @@ async def _ensure_dead(ctx, target_zone, out):
     _, pause_msg = await _pause_and_resume(rest, victim)
     if pause_msg:
         out.append(pause_msg)
-    ok, msg = await respawn_char(rest, cid, cfg)
+    _ok, msg = await respawn_char(rest, cid, cfg)
     out.append(f'{cfg["name"]}:respawn:{msg}')
     await asyncio.sleep(2)
     if was_sheltered:
-        ok, msg = await travel_to_zone(rest, cid, cfg, SAFE_ZONE)
+        _ok, msg = await travel_to_zone(rest, cid, cfg, SAFE_ZONE)
         out.append(f'{cfg["name"]}:re-shelter:{msg}')
         await asyncio.sleep(2)
         resume_msg = await _resume_victim(rest, victim)
