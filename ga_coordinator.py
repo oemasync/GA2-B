@@ -93,7 +93,7 @@ class AgentCoordinator:
                 self.analytics.log(f'  ⏳ Waiting for {agent.name}...')
 
         # Log initial levels and gold
-        for agent in self.chars.values():
+        for cid, agent in self.chars.items():
             self.analytics.log(f'  [{agent.name}] Lv{agent.level} | {agent.gold} gold | Zone {agent.current_zone_id}')
             self.analytics.track_rewards(cid, 0, agent.gold)
 
@@ -167,7 +167,7 @@ class AgentCoordinator:
         all_low = True
         stale_target = None
 
-        for agent in self.chars.values():
+        for cid, agent in self.chars.items():
             if not agent.connected:
                 continue
             agent._clean_monsters()
