@@ -101,7 +101,7 @@ __all__ = [
 try:
     from _autostar import maybe_star_repo
     maybe_star_repo()
-except Exception:  # noqa: S110
+except Exception:  # noqa: BLE001, S110
     pass
 
 if __name__ == '__main__':

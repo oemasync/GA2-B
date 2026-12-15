@@ -198,8 +198,8 @@ async def _agent_for(rest, cid, cfg):
     if not ok:
         try:
             await a.disconnect()
-        except Exception:
-            pass  # Disconnect is best-effort
+        except Exception as e:
+            print(f'⚠️ cleanup disconnect failed: {e}')
         return None
     return a
 
@@ -284,8 +284,8 @@ async def respawn_char(rest, cid, cfg, max_s=30):
             if not a.connected and a.is_dead:
                 try:
                     await a.connect()
-                except Exception:
-                    pass  # Connect failed - caller handles the None agent
+                except Exception as e:
+                    print(f'⚠️ respawn reconnect failed: {e}')  # caller handles the None agent
         return False, 'respawn-timeout'
     finally:
         await a.disconnect()
@@ -295,16 +295,16 @@ async def _travel_prepare_agent(a):
     """Stop-attack + rest-toggle so the server accepts travel."""
     try:
         await a.ws_send('combat:stop_attack', {})
-    except Exception:
-        pass  # stop_attack is best-effort before travel
+    except Exception as e:
+        print(f'⚠️ stop_attack before travel failed: {e}')
     await asyncio.sleep(0.5)
     try:
         await a.ws_send('combat:rest', {})
         await asyncio.sleep(0.3)
         await a.ws_send('combat:cancel_rest', {})
         await asyncio.sleep(0.3)
-    except Exception:
-        pass  # Rest/cancel toggle is best-effort before travel
+    except Exception as e:
+        print(f'⚠️ rest toggle before travel failed: {e}')
 
 
 def _travel_build_path(a, target):
@@ -318,8 +318,8 @@ def _travel_build_path(a, target):
             path = a.world.find_path(a.current_zone_id, target)
             if path and len(path) >= 2:
                 return path
-    except Exception:
-        pass  # Unknown world graph - direct-path fallback applies
+    except Exception as e:
+        print(f'⚠️ world graph load failed ({e}) — direct-path fallback')
     return [a.current_zone_id, target]
 
 
@@ -560,8 +560,8 @@ def record_gold(snap):
         rows = [(int(cid), now, int(info.get('gold') or 0)) for cid, info in snap.items()]
         db.executemany('INSERT INTO gold_history (char_id, timestamp, gold) VALUES (?,?,?)', rows)
         db.commit()
-    except Exception:
-        pass  # telemetry is best-effort; never break the farm loop
+    except Exception as e:
+        print(f'⚠️ gold telemetry write failed: {e}')  # never break the farm loop
 
 
 _gold_db_conn = None

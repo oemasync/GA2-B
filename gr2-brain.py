@@ -108,8 +108,8 @@ def _status_weapon_stats(weapon_item):
     if weapon_item.get('statsJson'):
         try:
             wpn_stats = json.loads(weapon_item['statsJson'])
-        except Exception:
-            pass  # Malformed statsJson - empty stats stand
+        except Exception as e:
+            print(f'⚠️ malformed statsJson skipped: {e}')
     return wpn_stats
 
 
@@ -123,8 +123,8 @@ def _status_armor_stats(equipped_slots):
                 armor_stats['pdef'] += ps.get('p_def', 0)
                 armor_stats['mdef'] += ps.get('m_def', 0)
                 armor_stats['count'] += 1
-            except Exception:
-                pass  # Malformed piece statsJson - piece skipped
+            except Exception as e:
+                print(f'⚠️ malformed armor statsJson skipped: {e}')
     return armor_stats
 
 
@@ -591,8 +591,8 @@ def _ah_collect_pickups(state, chars):
                             state.log(f"     \u2192 {json.dumps(result)[:100]}")
                         except urllib.request.HTTPError as e:
                             state.log(f"     \u2192 FAILED: {e.code}")
-        except Exception:
-            pass  # Pickup fetch is best-effort per char
+        except Exception as e:
+            state.log(f"  ⚠️ pickup fetch failed for {cname}: {e}")
 
 
 def _auction_house(state, chars):
@@ -941,8 +941,8 @@ def _party_quest(state, chars):
                     si = entry.get('stageInfo', {})
                     party_quest_stage = si.get('label', 'Unknown')
                     break
-        except Exception:
-            pass  # Shop buy is best-effort; failure logged by caller path
+        except Exception as e:
+            state.log(f"  ⚠️ party quest check failed for {cname}: {e}")
         if party_quest_active:
             break
 
@@ -1153,8 +1153,8 @@ def _bag_sell_duplicate(state, cid, bag, item_name, count):
                     {"characterId": cid, "inventorySlot": slot, "quantity": qty - 1},
                     state.token)
                 state.log(f"       Sold {qty - 1}× to NPC: {json.dumps(result)[:100]}")
-            except Exception:
-                pass  # NPC sell is best-effort
+            except Exception as e:
+                state.log(f"       ⚠️ NPC sell failed: {e}")
             break
 
 

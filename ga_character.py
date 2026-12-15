@@ -34,7 +34,15 @@ CASTER_CLASSES = {'wizard', 'cleric', 'mage', 'sorcerer', 'bishop',
 
 
 class CharacterAgent:
-    '''Controls a single character via WebSocket + REST API.'''
+    '''Controls a single character via WebSocket + REST API.
+
+    `analytics` is required at runtime: __init__ dereferences
+    `analytics.db` unconditionally, and every production construction
+    passes a real Analytics (ga_coordinator, gr2-autofarm-supervisor).
+    The `analytics=None` default + the type checker's "Optional member
+    access" warnings are therefore false positives on every
+    `self.analytics.*` call site in this module.
+    '''
     
     # Class-level global zone productivity tracking — shared across ALL instances.
     # Records {zone_id: timestamp} for zones that have had monsters recently.
@@ -191,8 +199,12 @@ class CharacterAgent:
                 exp = json.loads(base64.urlsafe_b64decode(payload_b64)).get('exp', 0)
                 if exp and exp - time.time() > 120:
                     return  # Token still valid — reuse it, no session rotation
-            except Exception:
-                pass  # Token refresh failed - caller forces full login (see ensure_token)
+            except Exception as e:
+                # Malformed/expired token — fall through to refresh/login.
+                # BLE001: the catch is deliberately broad — any parse or
+                # HTTP failure funnels into the refresh→login fallback
+                # below, which is the single recovery path for auth.
+                self.analytics.track_error(self.name, f'token check failed: {e}')
         # Refresh if we have a refresh_token (token missing or near expiry)
         try:
             refresh_req = urllib.request.Request(
@@ -206,9 +218,11 @@ class CharacterAgent:
                 self.rest.token = refresh_resp['accessToken']
                 self.rest.refresh_token = refresh_resp.get('refreshToken', self.rest.refresh_token)
                 return
-        except Exception:
-            # Refresh failed (expired or invalid refresh token) — force full login
-            pass
+        except Exception as e:
+            # Refresh failed (expired or invalid refresh token) — force full login.
+            # BLE001: deliberately broad — all auth-adjacent failures here
+            # mean the same thing (dead refresh token) and share one path.
+            self.analytics.track_error(self.name, f'token refresh failed: {e}')
         # Fallback: full login. Always call login() on refresh failure — the old
         # check `if not self.rest.token:` only catches unset tokens, not stale ones.
         # A token that exists but is expired still passes `if not token:`, so the
@@ -231,8 +245,11 @@ class CharacterAgent:
             )
             with urllib.request.urlopen(req, timeout=5):
                 pass  # Refresh accepted; token rotation handled by caller.
-        except Exception:
-            pass  # Malformed response - fall through to full login
+        except Exception as e:
+            # Fire-and-forget analytics push — a dashboard outage must
+            # never break gameplay. BLE001 deliberately broad (any
+            # HTTP/JSON failure means the same: drop the event).
+            self.analytics.track_error(self.name, f'stdb push failed: {e}')
 
     def _skill_name(self, skill_id):
         """Resolve skill ID to name from cached skills list."""
@@ -283,8 +300,8 @@ class CharacterAgent:
                 self.level = char_data.get('level', self.level)
                 self.current_zone_id = char_data.get('currentZoneId', self.current_zone_id)
                 self.is_dead = self.hp <= 0
-        except Exception:
-            pass  # REST fetch is advisory — WS game_state is authoritative
+        except Exception as e:
+            self.analytics.track_error(self.name, f'pre-connect fetch failed: {e}')
         ws_url = self.get_ws_url()
         try:
             # Cancel old tasks before creating new ones to prevent
@@ -311,8 +328,8 @@ class CharacterAgent:
                 })
                 try:
                     await self.ws.send(respawn_msg)
-                except Exception:
-                    pass  # Server may close — respawn may still process
+                except Exception as e:
+                    self.analytics.track_error(self.name, f'dead-respawn send failed: {e}')
             # Reset sync events on fresh connect
             self.travel_complete.clear()
             self.party_joined.clear()
@@ -1058,8 +1075,8 @@ class CharacterAgent:
         try:
             self.db.execute('INSERT INTO progression_markers (char_id, timestamp, event_type, detail) VALUES (?, ?, ?, ?)', (self.char_id, time.time(), event_type, detail))
             self.db.commit()
-        except Exception:
-            pass  # Progression marker is best-effort logging
+        except Exception as e:
+            self.analytics.track_error(self.name, f'progression marker failed: {e}')
 
 
     
@@ -1328,8 +1345,8 @@ class CharacterAgent:
                 speed = stats.get('attackSpeedMs')
                 if speed:
                     self.attack_speed_ms = speed
-        except Exception:
-            pass  # Malformed stats payload - keep previous attack speed
+        except Exception as e:
+            self.analytics.track_error(self.name, f'stats refresh failed: {e}')
 
     async def _combat_tick(self):
         """Single combat AI tick — handles death, rest, then role-specific fighting.
@@ -2520,8 +2537,8 @@ class CharacterAgent:
                         await self._travel_to_hunting_zone()
                         self._hunting_zone_id = None
                         return True, candidates
-            except Exception:
-                pass  # REST/map fetch failed - caller falls back gracefully
+            except Exception as e:
+                self.analytics.track_error(self.name, f'zone escape via 149 failed: {e}')
             self._zone_travel_blacklist.add(149)
         if self.current_zone_id == 1 and getattr(self, '_town_auto_backoff', 0) > time.time():
             self.analytics.log(f"[{self.name}] Town backoff active ({getattr(self, '_town_auto_backoff', 0) - time.time():.0f}s) — activating auto-farm fallback")
@@ -3510,8 +3527,8 @@ class CharacterAgent:
                     import asyncio
                     self._load_skills_from_rest_task = asyncio.get_event_loop().create_task(
                         self._load_skills_from_rest())
-                except Exception:
-                    pass  # Skill reload is best-effort after equip
+                except Exception as e:
+                    self.analytics.track_error(self.name, f'skill reload after equip failed: {e}')
             return trained
         except Exception as e:
             self.analytics.log(f"[{self.name}] auto-train failed: {e}")
@@ -4205,8 +4222,8 @@ class CharacterAgent:
         if self.ws:
             try:
                 await self.ws.close()
-            except Exception:
-                pass  # Close is best-effort during disconnect
+            except Exception as e:
+                self.analytics.track_error(self.name, f'ws close failed: {e}')
             self.ws = None
 
 
