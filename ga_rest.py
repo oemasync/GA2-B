@@ -1,4 +1,5 @@
 """Module ga_rest — extracted from grimeage_agent.py (behavior-preserving split)."""
+__all__ = ['RestClient']
 import json
 import urllib.request as urllib
 import ssl

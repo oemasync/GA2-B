@@ -27,6 +27,22 @@ CHAR_ZONE = {1069: 53, 1070: 53, 1071: 64188}
 SAFE_ZONE = 149
 
 
+def _char_alerts(per_char):
+    alerts = []
+    for c in per_char:
+        name, lv, zone, target, state = c['name'], c['lv'], c['zone'], c['target'], c['state']
+        hp, max_hp = c['hp'], c['max_hp']
+        # A char resting AF-off in the safe city is rotation-sheltered (normal).
+        sheltered = (not c['farming']) and zone == SAFE_ZONE and state != 'dead'
+        if zone != target and not sheltered:
+            alerts.append(f'{name} (Lv{lv}): WRONG ZONE {zone} (should be {target}) | State:{state}')
+        elif state == 'dead' or hp <= 0:
+            alerts.append(f'{name} (Lv{lv}): DEAD at zone {zone}!')
+        elif hp < max_hp * 0.3:
+            alerts.append(f'{name} (Lv{lv}): LOW HP {hp}/{max_hp} at zone {zone}')
+    return alerts
+
+
 def main():
     issues = []
     # 1. Supervisor service health
@@ -42,14 +58,13 @@ def main():
     r = RestClient(ACCOUNT_EMAIL, ACCOUNT_PASSWORD)
     r.login()
     if not getattr(r, 'token', None):
-        print(f'[FAIL] Login failed')
+        print('[FAIL] Login failed')
         sys.exit(1)
     chars = r.get('/api/characters')
     if not isinstance(chars, list):
         print(f'[FAIL] Characters fetch failed: {chars}')
         sys.exit(1)
     per_char = []
-    farming_count = 0
     for c in chars:
         cid = c.get('id')
         name = c.get('name')
@@ -60,8 +75,6 @@ def main():
         hp = c.get('hp') or 0
         max_hp = c.get('maxHp') or 1
         target = CHAR_ZONE.get(cid)
-        if farming:
-            farming_count += 1
         per_char.append({'id': cid, 'name': name, 'lv': lv, 'zone': zone,
                          'target': target, 'state': state, 'farming': farming,
                          'hp': hp, 'max_hp': max_hp})
@@ -72,17 +85,7 @@ def main():
     #   - a char is dead / in the wrong zone (never acceptable)
     #   - MORE than one char is not-farming (>1 idle means production loss)
     #   - the farm service is down
-    for c in per_char:
-        name, lv, zone, target, state = c['name'], c['lv'], c['zone'], c['target'], c['state']
-        hp, max_hp = c['hp'], c['max_hp']
-        # A char resting AF-off in the safe city is rotation-sheltered (normal).
-        sheltered = (not c['farming']) and zone == SAFE_ZONE and state != 'dead'
-        if zone != target and not sheltered:
-            issues.append(f'{name} (Lv{lv}): WRONG ZONE {zone} (should be {target}) | State:{state}')
-        elif state == 'dead' or hp <= 0:
-            issues.append(f'{name} (Lv{lv}): DEAD at zone {zone}!')
-        elif hp < max_hp * 0.3:
-            issues.append(f'{name} (Lv{lv}): LOW HP {hp}/{max_hp} at zone {zone}')
+    issues.extend(_char_alerts(per_char))
     idle = [c['name'] for c in per_char if not c['farming'] and c['state'] != 'traveling']
     if len(idle) > 1:
         issues.append(f'{len(idle)} chars NOT FARMING (should be ≤1 rotated out): {" ".join(idle)}')

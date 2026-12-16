@@ -1,4 +1,5 @@
 """Module ga_config — extracted from grimeage_agent.py (behavior-preserving split)."""
+__all__ = ['ACCOUNT_EMAIL', 'ACCOUNT_PASSWORD', 'BASE', 'WS_BASE', 'DB_PATH', 'CHARACTERS', 'HP_SAFE_PCT', 'HP_REST_PCT', 'MP_LOW_PCT', 'POTION_HP_PCT', 'POTION_MP_PCT', 'AUTOFARM_HP_MIN', 'AUTOFARM_MP_MIN', 'GEAR_SLOTS', 'JUNK_TYPES', 'VENDOR_TRASH_KEYWORDS']
 ACCOUNT_EMAIL = 'hermes.bot.gr2@gmail.com'
 ACCOUNT_PASSWORD = 'GrimeageBot2026!'
 BASE = 'https://grimeage2.com'

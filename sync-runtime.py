@@ -29,8 +29,7 @@ FILES = [
 ]
 
 
-def main():
-    verify = '--verify' in sys.argv
+def _sync_all():
     copied = 0
     for f in FILES:
         src = os.path.join(REPO, f)
@@ -40,23 +39,31 @@ def main():
         shutil.copyfile(src, dst)
         copied += 1
     print(f'synced {copied} files -> {RUNTIME}')
-    if verify:
-        bad = 0
-        for f in FILES:
-            src = os.path.join(REPO, f)
-            dst = os.path.join(RUNTIME, f)
-            if not os.path.exists(src):
-                continue
-            try:
-                with open(src, 'rb') as a, open(dst, 'rb') as b:
-                    if a.read() != b.read():
-                        bad += 1
-                        print(f'  MISMATCH: {f}')
-            except OSError as e:
-                bad += 1
-                print(f'  READ ERR: {f}: {e}')
-        print(f'verify: {"OK (all match)" if bad == 0 else f"{bad} MISMATCHES"}')
-        return 1 if bad else 0
+
+
+def _verify_all():
+    bad = 0
+    for f in FILES:
+        src = os.path.join(REPO, f)
+        dst = os.path.join(RUNTIME, f)
+        if not os.path.exists(src):
+            continue
+        try:
+            with open(src, 'rb') as a, open(dst, 'rb') as b:
+                if a.read() != b.read():
+                    bad += 1
+                    print(f'  MISMATCH: {f}')
+        except OSError as e:
+            bad += 1
+            print(f'  READ ERR: {f}: {e}')
+    print(f'verify: {"OK (all match)" if bad == 0 else f"{bad} MISMATCHES"}')
+    return 1 if bad else 0
+
+
+def main():
+    _sync_all()
+    if '--verify' in sys.argv:
+        return _verify_all()
     return 0
 
 

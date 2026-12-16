@@ -1,4 +1,5 @@
 """Module ga_catalog — extracted from grimeage_agent.py (behavior-preserving split)."""
+__all__ = ['WEAPON_CATALOG', 'WEAPON_TREE', 'ARMOR_TREE', 'ACCESSORY_TREE']
 WEAPON_CATALOG = {
     'Abyssal Blade': (184, 106, 40),
     'Abyssal Crusher': (210, 122, 40),

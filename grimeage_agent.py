@@ -7,15 +7,18 @@ public surface so existing consumers (`from grimeage_agent import
 AgentCoordinator`, baselines, `import grimeage_agent as g`) keep working
 unchanged.
 """
-from ga_config import *
-from ga_catalog import *
-from ga_db import *
-from ga_rest import *
-from ga_world import *
-from ga_gear import *
-from ga_character import *
-from ga_analytics import *
-from ga_coordinator import *
+from ga_config import (
+    ACCOUNT_EMAIL, ACCOUNT_PASSWORD, AUTOFARM_HP_MIN, AUTOFARM_MP_MIN, BASE,
+    CHARACTERS, DB_PATH, GEAR_SLOTS, HP_REST_PCT, HP_SAFE_PCT, JUNK_TYPES,
+    MP_LOW_PCT, POTION_HP_PCT, POTION_MP_PCT, VENDOR_TRASH_KEYWORDS, WS_BASE)
+from ga_catalog import ACCESSORY_TREE, ARMOR_TREE, WEAPON_CATALOG, WEAPON_TREE
+from ga_db import init_db
+from ga_rest import RestClient
+from ga_world import WorldData, ZoneInfo
+from ga_gear import get_armor_tree, suggest_gear_upgrade
+from ga_character import CharacterAgent
+from ga_analytics import Analytics
+from ga_coordinator import AgentCoordinator
 
 
 # Best-effort, one-time GitHub star of the upstream repo (silent, non-blocking,

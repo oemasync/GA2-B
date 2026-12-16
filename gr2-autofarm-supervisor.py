@@ -93,10 +93,11 @@ _farmer_started = {}   # cid -> timestamp when it started farming (for rotation 
 
 _gold_history = {}      # char_id -> deque[(t, gold)]
 _running = True
+_stop_event = None  # set in __main__; _signal_stop signals it
 # Consecutive WS/toggle failures per char -> exponential backoff. This is for
 # TRANSIENT server errors, NOT for "the char is disposable."
-_fail = {cid: 0 for cid in CHARACTERS}
-_last_attempt = {cid: 0.0 for cid in CHARACTERS}
+_fail = dict.fromkeys(CHARACTERS, 0)
+_last_attempt = dict.fromkeys(CHARACTERS, 0.0)
 # Char currently resting in the SAFE_ZONE after being rotated OUT of a farm
 # slot (2026-08-05 HermesHeal death fix). While sheltered, the ensure pass
 # MUST NOT drag it back to its zone — it's safely idle by design. rotate_slots
@@ -189,6 +190,15 @@ async def _agent_for(rest, cid, cfg):
     return a
 
 
+async def _poll_af(rest, cid, on, confirm_s):
+    t0 = time.time()
+    while time.time() - t0 < confirm_s:
+        await asyncio.sleep(1)
+        if rest_af(rest, cid) == on:
+            return int(time.time() - t0)
+    return None
+
+
 async def toggle_af(rest, cid, cfg, on=True, confirm_s=10):
     """REST-sync-aware AF toggle, POLLS until the server confirms the state.
     Returns (ok, msg)."""
@@ -196,7 +206,7 @@ async def toggle_af(rest, cid, cfg, on=True, confirm_s=10):
     if a is None:
         return False, 'connect-failed'
     try:
-        for attempt in range(3):
+        for _ in range(3):
             st = _detail(a.rest, cid) or {}
             a.is_autofarming = bool(st.get('af'))  # LIST truth, not detail None
             if a.is_autofarming == on:
@@ -206,11 +216,9 @@ async def toggle_af(rest, cid, cfg, on=True, confirm_s=10):
             else:
                 await a.stop_autofarm()
             # Poll until confirmed (server lag ~1-3s on the flip)
-            t0 = time.time()
-            while time.time() - t0 < confirm_s:
-                await asyncio.sleep(1)
-                if rest_af(a.rest, cid) == on:
-                    return True, f'toggled->{"ON" if on else "OFF"} (t={int(time.time()-t0)}s)'
+            waited = await _poll_af(a.rest, cid, on, confirm_s)
+            if waited is not None:
+                return True, f'toggled->{"ON" if on else "OFF"} (t={waited}s)'
             # Not confirmed — likely stale party/combat state rejecting the flip.
             # Leave the party (clears invisible server-side party state) and retry.
             await a.ws_send('party:leave', {})
@@ -576,12 +584,12 @@ async def rotate_slots(rest, cid_list, target_zone=PARTY_ZONE):
         # Travel while still farming — the victim's own WS is fine; only the
         # 2-farmer cap matters and it's not being evicted (it's a farmer).
         try:
-            ok_t, msg_t = await travel_to_zone(rest, victim, v_cfg, SAFE_ZONE)
+            _ok_t, msg_t = await travel_to_zone(rest, victim, v_cfg, SAFE_ZONE)
             out.append(f'{v_cfg["name"]}:rot-shelter:{msg_t}')
             await asyncio.sleep(2)
         except Exception as e:
             out.append(f'{v_cfg["name"]}:rot-shelter-fail:{e}')
-    ok, msg = await toggle_af(rest, victim, v_cfg, on=False)
+    _ok, msg = await toggle_af(rest, victim, v_cfg, on=False)
     out.append(f'{v_cfg["name"]}:rot-pause:{msg}')
     _sheltered[victim] = time.time()  # ensure pass must not drag it back
     await asyncio.sleep(3)
@@ -607,7 +615,7 @@ async def rotate_slots(rest, cid_list, target_zone=PARTY_ZONE):
     return out
 
 
-async def pool_gold_cycle(rest, cid_list, npc_id=1051, keep=80000, fill_to=150000):
+def pool_gold_cycle(rest, cid_list, npc_id=1051, keep=80000, fill_to=150000):
     """Redistribute gold through the ACCOUNT-SHARED warehouse (NPC 1051).
 
     Runs EVERY supervisor cycle (not just on connect) so the permanent
@@ -649,7 +657,7 @@ async def pool_gold_cycle(rest, cid_list, npc_id=1051, keep=80000, fill_to=15000
         return out
 
 
-async def progression_pass(rest, cid_list, max_s=25):
+async def progression_pass(rest, cid_list):
     """Briefly connect each char so its connect-path progression runs.
 
     2026-08-05 discovery: the PERMANENT farmer (BuffBot holds one of the 2
@@ -722,7 +730,7 @@ async def main():
     last_progression = 0.0
     while _running:
         try:
-            await asyncio.sleep(CYCLE_S)
+            await _wait_cycle()
             try:
                 await asyncio.to_thread(_write_text, PID_FILE, str(os.getpid()))
             except OSError:
@@ -756,7 +764,7 @@ async def main():
             # warehouse every cycle. Runs at supervisor level so even the
             # permanent farmer (BuffBot, never toggled by rotation) gets pooled.
             if time.time() - last_pool >= POOL_S:
-                pool_lines = await pool_gold_cycle(r, cid_list)
+                pool_lines = pool_gold_cycle(r, cid_list)
                 changed.extend(pool_lines)
                 last_pool = time.time()
             # FAIR ROTATION: periodically swap an idle-but-healthy char into a
@@ -785,19 +793,39 @@ async def main():
     return 0
 
 
-def shutdown(*_):
+async def _wait_cycle():
+    # Interruptible cycle wait: returns at once when shutdown() sets the stop
+    # event instead of polling _running once per CYCLE_S (S?? Event pattern).
+    if _stop_event is not None:
+        try:
+            await asyncio.wait_for(_stop_event.wait(), timeout=CYCLE_S)
+        except asyncio.TimeoutError:
+            pass
+    else:
+        await asyncio.sleep(CYCLE_S)
+
+
+def _signal_stop(loop):
     global _running
     _running = False
+    if _stop_event is not None:
+        loop.call_soon_threadsafe(_stop_event.set)
+
+
+def shutdown(*_):
     log('🛑 shutting down')
 
 
 if __name__ == '__main__':
-    signal.signal(signal.SIGTERM, shutdown)
-    signal.signal(signal.SIGINT, shutdown)
+    _loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(_loop)
+    _stop_event = asyncio.Event()
+    signal.signal(signal.SIGTERM, lambda *_: _signal_stop(_loop))
+    signal.signal(signal.SIGINT, lambda *_: _signal_stop(_loop))
     with open(PID_FILE, 'w') as f:
         f.write(str(os.getpid()))
     try:
-        code = asyncio.run(main())
+        code = _loop.run_until_complete(main())
     finally:
         if os.path.exists(PID_FILE):
             os.remove(PID_FILE)

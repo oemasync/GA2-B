@@ -1,4 +1,5 @@
 """Module ga_analytics — extracted from grimeage_agent.py (behavior-preserving split)."""
+__all__ = ['Analytics']
 import time
 from collections import Counter, defaultdict
 
@@ -57,6 +58,9 @@ class Analytics:
 
     
     def track_skill_use(self, char_id=None, skill_name=None):
+        # Intentionally a no-op sink: skill-use telemetry is tracked via the
+        # empirical cast profiler on CharacterAgent; this hook exists so
+        # callers can emit unconditionally without a capability check.
         pass
 
     
@@ -100,7 +104,7 @@ class Analytics:
         }
 
     
-    def report(self, force=None):
+    def report(self):
         now = time.time()
         start_times = [c.get('start_time', now) for c in self.chars.values()]
         elapsed = min(start_times, default=now)

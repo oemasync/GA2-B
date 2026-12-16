@@ -1,4 +1,5 @@
 """Module ga_character — extracted from grimeage_agent.py (behavior-preserving split)."""
+__all__ = ['CharacterAgent']
 import asyncio
 import json
 import urllib.request as urllib
@@ -7,6 +8,18 @@ import websockets
 from ga_config import BASE, GEAR_SLOTS, JUNK_TYPES, VENDOR_TRASH_KEYWORDS, WS_BASE
 from ga_world import WorldData
 from ga_catalog import WEAPON_CATALOG
+
+# WS message types / REST paths repeated across handlers (S1192 literals).
+MSG_COMBAT_ATTACK = 'combat:attack'
+MSG_COMBAT_TOGGLE_AUTOFARM = 'combat:toggle_autofarm'
+MSG_COMBAT_REST = 'combat:rest'
+MSG_COMBAT_CANCEL_REST = 'combat:cancel_rest'
+MSG_COMBAT_USE_SKILL = 'combat:use_skill'
+MSG_COMBAT_SELECT_TARGET = 'combat:select_target'
+MSG_COMBAT_STOP_ATTACK = 'combat:stop_attack'
+MSG_PARTY_LEAVE = 'party:leave'
+PATH_WORLD_MAP = '/api/world/map'
+PATH_CRAFTING_CRAFT = '/api/crafting/craft'
 
 
 class CharacterAgent:
@@ -140,7 +153,7 @@ class CharacterAgent:
         self.max_reconnect_delay = 30
 
     
-    async def ensure_token(self):
+    def ensure_token(self):
         '''Fetch fresh token if needed. Only refresh when the current token is
         near expiry. The old code refreshed on EVERY connect, rotating the
         account session server-side and dropping any other live WS using the
@@ -195,7 +208,7 @@ class CharacterAgent:
                 headers={'Content-Type': 'application/json'}, method='POST',
             )
             with urllib.request.urlopen(req, timeout=5):
-                pass
+                pass  # fire-and-forget stdb push: response body intentionally unread
         except Exception:
             pass
 
@@ -230,7 +243,7 @@ class CharacterAgent:
 
     async def connect(self):
         '''Connect WebSocket and start message loop.'''
-        await self.ensure_token()
+        self.ensure_token()
         # Pre-check character state via REST before WS connection.
         # Dead characters (HP=0) trigger a server-side WS close shortly after
         # the HTTP upgrade. By sending respawn immediately after WS connect
@@ -310,8 +323,7 @@ class CharacterAgent:
                 self.connected = False
                 break
         # Connection lost — the daemon's monitor loop handles reconnection
-        if self._keep_running:
-            pass
+        # (driven by _reconnect_watcher); nothing to do here.
 
     
     async def _send_keepalive(self):
@@ -326,7 +338,7 @@ class CharacterAgent:
         self.last_event_time = time.time()
 
         if msg_type == 'game_state':
-            await self._handle_game_state(payload)
+            self._handle_game_state(payload)
         elif msg_type == 'player:stats_update':
             self._handle_stats_update(payload)
         elif msg_type == 'player:level_up':
@@ -346,7 +358,7 @@ class CharacterAgent:
                 self.is_in_combat = True
                 self.is_resting = False
                 self.combat_state = 'FIGHTING'
-        elif msg_type == 'combat:attack':
+        elif msg_type == MSG_COMBAT_ATTACK:
             self._handle_attack(payload)
             # Detect skill cast completion: if we sent a skill and this attack
             # is from us with magical/dot type, the cast likely completed.
@@ -370,7 +382,7 @@ class CharacterAgent:
                 else:
                     min_cast = 1.0
                 if elapsed >= min_cast:
-                    self._record_cast_completion(payload.get('remainingHp'))
+                    self._record_cast_completion()
         elif msg_type == 'combat:heal_applied':
             self._handle_heal(payload)
             # Healing skill completed — measure cast time
@@ -437,7 +449,7 @@ class CharacterAgent:
             if reason == 'death':
                 self.is_dead = True
         elif msg_type == 'combat:waiting':
-            pass
+            pass  # server queueing notice: no state change by design
         elif msg_type == 'combat:monster_spawned':
             now = time.time()
             monster = {
@@ -521,7 +533,7 @@ class CharacterAgent:
             self.current_target = None
             self._target_attack_initiated = False
         elif msg_type == 'travel_start':
-            pass
+            pass  # travel_complete carries the zone change; start needs no state
         elif msg_type == 'travel_complete':
             zid = payload.get('zoneId', payload.get('toZoneId', None))
             # Guard against string zone names (same bug as game_state) — only
@@ -538,7 +550,7 @@ class CharacterAgent:
             self._travel_sent_at = 0
         elif msg_type == 'error':
             err_msg = str(payload)
-            if 'cannot rest while under attack' in err_msg.lower():
+            if 'cannot rest while under attack' in err_msg.lower() or 'cannot rest while in combat' in err_msg.lower():  # identical handling for both wordings
                 # Server says character is under active monster attack — different
                 # from stale combat state. The generic "cannot rest" handler sets
                 # an 8s backoff which creates a 15-25% HP dead zone: character
@@ -565,19 +577,6 @@ class CharacterAgent:
                 self._emergency_rest_until = time.time() + 5.0
                 # NOT tracked as an error — this is a server state transition that
                 # the force-exit path handles automatically.
-            elif 'cannot rest while in combat' in err_msg.lower():
-                # Same as 'under attack' above — stale combat state persists
-                # after monsters are cleared. Route to force-exit path instead
-                # of the generic 8s backoff which creates a 15-25% HP dead zone.
-                self.is_resting = False
-                self.combat_state = 'IDLE'
-                self._target_attack_initiated = False
-                self.is_in_combat = True  # Force-exit will clear stale combat state
-                self._rest_blocked_until = time.time() + 2.0
-                # Same emergency grace fix — prevents backoff gate from blocking
-                # the is_in_combat force-exit path (see above comment).
-                self._emergency_rest_until = time.time() + 5.0
-                # Not tracked as error — force-exit retry handles the timing.
             elif 'cannot rest' in err_msg.lower() or 'not resting' in err_msg.lower():
                 self.is_resting = False
                 self.combat_state = 'IDLE'
@@ -585,9 +584,7 @@ class CharacterAgent:
                 # skip the backoff AND the error track — rest rejection is expected
                 # during the rest retry loop (server combat timer ~6-10s). The retry
                 # loop handles this gracefully without needing an error signal.
-                if getattr(self, '_emergency_rest_until', 0) > time.time():
-                    pass
-                else:
+                if getattr(self, '_emergency_rest_until', 0) <= time.time():
                     self.analytics.track_error(self.name, f"Server: {payload}")
                     # Backoff: dynamic cooldown after rejected rest.
                     # Base 8s, extended by current blocked_until if we keep getting rejected.
@@ -691,12 +688,12 @@ class CharacterAgent:
                     self.is_in_party = True
                     self.analytics.log(f"[{self.name}] Detected server-side party state — marked as partied")
         elif msg_type.startswith('party:'):
-            await self._handle_party_event(msg_type, payload)
+            self._handle_party_event(msg_type, payload)
         elif msg_type.startswith('whisper:'):
-            pass
+            pass  # whispers are informational only; not acted on
 
 
-    async def _handle_game_state(self, payload: dict):
+    def _handle_game_state(self, payload: dict):
         """Full game state on connect — character, stats, zone, players."""
         char = payload.get('character', {})
 
@@ -791,7 +788,7 @@ class CharacterAgent:
             if (self.gold or 0) > 200000:
                 self._auto_buy_gear_upgrades()
                 self.fetch_inventory()
-            await self._load_skills_from_rest()
+            self._load_skills_from_rest()
             # Pre-filter skills based on current weapon — removes skills that
             # require weapons we don't have, so _use_best_skill doesn't waste
             # ticks iterating through unusable skills.
@@ -802,7 +799,7 @@ class CharacterAgent:
             # Skills missing after reconnect (WS disconnected before game_state
             # loaded skills on first connect). Re-fetch so combat AI can fire.
             self.fetch_inventory()
-            await self._load_skills_from_rest()
+            self._load_skills_from_rest()
             self._filter_skills_by_weapon()
 
     
@@ -812,7 +809,6 @@ class CharacterAgent:
         self.mp = payload.get('mp', self.mp)
         self.max_mp = payload.get('maxMp', self.max_mp)
         self.xp = payload.get('xp', self.xp)
-        old_level = self.level
         self.level = payload.get('level', self.level)
         # Reset respawn backoff counter when revived
         was_dead = self.is_dead
@@ -829,7 +825,6 @@ class CharacterAgent:
     
     def _handle_loot(self, payload=None):
         item_name = payload.get('itemName', '?')
-        quantity = payload.get('quantity', 1)
         rarity = payload.get('rarity', 'common')
         self.analytics.track_loot(self.char_id, item_name, rarity)
 
@@ -967,7 +962,7 @@ class CharacterAgent:
         self._respawn_zone = payload.get('respawnZone')
 
     
-    async def _handle_party_event(self, msg_type=None, payload=None):
+    def _handle_party_event(self, msg_type=None, payload=None):
         """Handle party-related WS events."""
         if msg_type == 'party:invite_received':
             self._pending_invite_from = payload.get('fromCharId')
@@ -1098,30 +1093,30 @@ class CharacterAgent:
     async def start_autofarm(self):
         """Start auto-farming."""
         if not self.is_autofarming:
-            await self.ws_send('combat:toggle_autofarm', {})
+            await self.ws_send(MSG_COMBAT_TOGGLE_AUTOFARM, {})
             self.is_autofarming = True
 
     
     async def stop_autofarm(self):
         '''Stop auto-farming.'''
         if self.is_autofarming:
-            await self.ws_send('combat:toggle_autofarm', {})
+            await self.ws_send(MSG_COMBAT_TOGGLE_AUTOFARM, {})
             self.is_autofarming = False
 
     
     async def rest(self):
         """Start resting."""
-        await self.ws_send('combat:rest', {})
+        await self.ws_send(MSG_COMBAT_REST, {})
         self.is_resting = True
 
     async def cancel_rest(self):
         """Cancel current rest."""
-        await self.ws_send('combat:cancel_rest', {})
+        await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
         self.is_resting = False
 
     
     
-    async def set_rest_config(self, enabled=None, hp_threshold=None, mp_threshold=None):
+    def set_rest_config(self, enabled=None, hp_threshold=None, mp_threshold=None):
         """Configure rest thresholds for auto-rest."""
         if enabled is not None:
             self.rest_enabled = enabled
@@ -1160,7 +1155,7 @@ class CharacterAgent:
     async def use_skill(self, skill_id=None, target_id=None, target_type='monster'):
         '''Use a skill on a target.'''
         if skill_id and target_id:
-            await self.ws_send('combat:use_skill', {
+            await self.ws_send(MSG_COMBAT_USE_SKILL, {
                 'skillId': skill_id,
                 'targetId': target_id,
                 'targetType': target_type
@@ -1170,7 +1165,7 @@ class CharacterAgent:
     async def attack(self, target_id=None, target_type='monster'):
         '''Start auto-attacking a target.'''
         if target_id:
-            await self.ws_send('combat:attack', {
+            await self.ws_send(MSG_COMBAT_ATTACK, {
                 'targetId': target_id,
                 'targetType': target_type
             })
@@ -1179,7 +1174,7 @@ class CharacterAgent:
     async def select_target(self, target_id=None, target_type='monster'):
         '''Select a target (required before attack by server protocol).'''
         if target_id:
-            await self.ws_send('combat:select_target', {
+            await self.ws_send(MSG_COMBAT_SELECT_TARGET, {
                 'targetId': target_id,
                 'targetType': target_type
             })
@@ -1207,14 +1202,14 @@ class CharacterAgent:
     
     async def party_leave(self):
         """Leave current party."""
-        await self.ws_send('party:leave', {})
+        await self.ws_send(MSG_PARTY_LEAVE, {})
         self.is_in_party = False
         self.party_id = None
         self.party_members = {}
         self.analytics.log(f"[{self.name}] Left party")
 
     
-    async def set_autofarm_rotation(self, skills_config=None):
+    def set_autofarm_rotation(self, skills_config=None):
         '''Set auto-farm skill rotation via REST.'''
         if skills_config:
             result = self.rest.post(f'/api/skills/config/{self.char_id}', {'autoConfig': skills_config})
@@ -1246,7 +1241,7 @@ class CharacterAgent:
         # stale — leave so the server clears combat state and allows rest.
         if self.is_in_party and not self.partner_agents:
             self.analytics.log(f"[{self.name}] Stale party state (no partners) — leaving party")
-            await self.ws_send('party:leave', {})
+            await self.ws_send(MSG_PARTY_LEAVE, {})
             self.is_in_party = False
             self.party_members = {}
         # Dead-character recovery: if dead at connect, respawn and travel before starting loop
@@ -1262,7 +1257,7 @@ class CharacterAgent:
             if self.ws and self.connected:
                 await self.ws_send('respawn', {})
                 # Wait for respawn to complete (up to 15s)
-                for i in range(30):
+                for _ in range(30):
                     await asyncio.sleep(0.5)
                     if not self.is_dead and self.hp > 0:
                         break
@@ -1345,7 +1340,7 @@ class CharacterAgent:
             self._combat_task = asyncio.create_task(self._combat_loop())
             self.analytics.log(f"[{self.name}] Combat AI enabled ({self.role})")
 
-    async def disable_combat(self):
+    def disable_combat(self):
         """Disable the manual combat AI loop."""
         self.combat_enabled = False
         if self._combat_task and not self._combat_task.done():
@@ -1368,7 +1363,7 @@ class CharacterAgent:
             # Refresh stats every 30s wall-clock to pick up gear/upgrade changes
             if time.time() - self._last_stats_refresh > 30.0:
                 self._last_stats_refresh = time.time()
-                await self._refresh_stats()
+                self._refresh_stats()
             # Adaptive tick rate: during combat, sleep until the next action
             # is available instead of busy-looping at 200ms. This saves ~60-70%
             # of wasted ticks when waiting for skill cast+block to complete.
@@ -1385,7 +1380,7 @@ class CharacterAgent:
             else:
                 await asyncio.sleep(1.0)
 
-    async def _refresh_stats(self):
+    def _refresh_stats(self):
         """Refresh character stats from API to pick up gear/upgrade changes."""
         try:
             stats = self.fetch_stats()
@@ -1434,7 +1429,7 @@ class CharacterAgent:
                     # Even when travel attempts are on backoff or failed, check rest.
                     # A character stuck in town at 30% HP should recover HP/MP
                     # instead of sitting idle for 60+ seconds.
-                    rested = await self._check_rest_needed()
+                    await self._check_rest_needed()
                     return
                 # City escape (zone 149): the zone finder is the ONLY way back —
                 # _hunting_zone_id may be None after the travel error handler
@@ -1481,9 +1476,8 @@ class CharacterAgent:
                 # Re-seed monsters if we're in a hunting zone with 0 monsters
                 # Server doesn't spawn monsters without recent auto-farm activity.
                 # Reseed skipped in party mode — coordinator handles it
-                if self.is_in_party:
-                    pass
-                elif self.combat_state != 'TRAVELING':
+                # Reseed skipped in party mode — coordinator handles it
+                if not self.is_in_party and self.combat_state != 'TRAVELING':
                     if (self.current_zone_id == self._hunting_zone_id
                             and not self.is_dead and self.hp > 0):
                         now = time.time()
@@ -1566,7 +1560,7 @@ class CharacterAgent:
         # is proportionally larger on fast casts)
         return min(all_times) * 0.15
 
-    def _record_cast_completion(self, extra=None):
+    def _record_cast_completion(self):
         """Record actual time a skill took to cast, based on server events.
         Fires via three paths:
         - combat:casting_complete (fighters/physical skills — reliable)
@@ -1634,7 +1628,7 @@ class CharacterAgent:
                 elif getattr(self, '_emergency_rest_until', 0) > time.time():
                     pass  # Stay resting during grace period
                 else:
-                    await self.ws_send('combat:cancel_rest', {})
+                    await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
                     self.is_resting = False
                     self.combat_state = 'IDLE'
                     return False
@@ -1650,7 +1644,7 @@ class CharacterAgent:
                 elif getattr(self, '_emergency_rest_until', 0) > time.time():
                     self._hp_at_rest_start = self.hp  # Reset baseline during grace
                 else:
-                    await self.ws_send('combat:cancel_rest', {})
+                    await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
                     self.is_resting = False
                     self.combat_state = 'IDLE'
                     return False
@@ -1690,12 +1684,12 @@ class CharacterAgent:
             ) + 3.0  # 3s buffer
             rest_timeout = max(15.0, min(time_to_full, 60.0))
             if time.time() - self._rest_start_time > rest_timeout:
-                await self.ws_send('combat:cancel_rest', {})
+                await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
                 self.is_resting = False
                 self.combat_state = 'IDLE'
                 return False
             if hp_pct >= self.rest_hp_target and mp_pct >= self.rest_mp_target:
-                await self.ws_send('combat:cancel_rest', {})
+                await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
                 self.is_resting = False
                 self.combat_state = 'IDLE'
             # Update HP baseline — if HP rose during rest, use new peak for damage detection
@@ -1741,7 +1735,7 @@ class CharacterAgent:
                     # combat timer, but when a new monster spawns during that
                     # 8.5s window (from reseed or party activity), the character
                     # stands still taking damage with no way to defend.
-                    await self.ws_send('combat:stop_attack', {})
+                    await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
                     self._target_attack_initiated = False
                     await asyncio.sleep(2.0)
                     self.is_in_combat = False
@@ -1750,7 +1744,7 @@ class CharacterAgent:
                     # Try rest immediately — short path keeps critical-low-HP
                     # chars from dying while the long 8.5s path processes.
                     self._last_rest_attempt = time.time()
-                    await self.ws_send('combat:rest', {})
+                    await self.ws_send(MSG_COMBAT_REST, {})
                     self.is_resting = True
                     self._hp_at_rest_start = self.hp
                     self._rest_start_time = time.time()
@@ -1768,7 +1762,7 @@ class CharacterAgent:
                 # is False, the server may have combat active from auto-farm (reseed
                 # toggle). Without this, server rejects combat:rest because it still
                 # thinks the character is in combat.
-                await self.ws_send('combat:stop_attack', {})
+                await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
                 self._target_attack_initiated = False
                 await asyncio.sleep(1.0)
                 # Use start/stop auto-farm with party-clearing pattern (same as
@@ -1782,7 +1776,7 @@ class CharacterAgent:
                     # Server-side party state blocks auto-farm — leave party and retry
                     self.is_in_party = False
                     self.party_members = {}
-                    await self.ws_send('party:leave', {})
+                    await self.ws_send(MSG_PARTY_LEAVE, {})
                     await asyncio.sleep(3)
                     await self.start_autofarm()
                     await asyncio.sleep(0.5)
@@ -1791,7 +1785,7 @@ class CharacterAgent:
                 # Send another stop_attack to clear it and start the combat
                 # cooldown timer fresh. Then wait long enough for the server's
                 # combat timer to expire (~6-10s from last action).
-                await self.ws_send('combat:stop_attack', {})
+                await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
                 await asyncio.sleep(7.0)  # ~8.5s total from first stop_attack
 
                 self.is_in_combat = False
@@ -1808,7 +1802,7 @@ class CharacterAgent:
 
                 # Try rest once — the combat timer has had ~8.5s to expire.
                 self._last_rest_attempt = time.time()
-                await self.ws_send('combat:rest', {})
+                await self.ws_send(MSG_COMBAT_REST, {})
                 self.is_resting = True
                 self._hp_at_rest_start = self.hp
                 self._rest_start_time = time.time()
@@ -1827,7 +1821,7 @@ class CharacterAgent:
                 while time.time() < retry_end:
                     await asyncio.sleep(2.0)
                     self._last_rest_attempt = time.time()
-                    await self.ws_send('combat:rest', {})
+                    await self.ws_send(MSG_COMBAT_REST, {})
                     self.is_resting = True
                     self._hp_at_rest_start = self.hp
                     self._rest_start_time = time.time()
@@ -1901,7 +1895,7 @@ class CharacterAgent:
                 self._last_rest_attempt = time.time()
                 # Stop auto-attack first (can't rest while in combat)
                 if self._target_attack_initiated:
-                    await self.ws_send('combat:stop_attack', {})
+                    await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
                     self._target_attack_initiated = False
                     await asyncio.sleep(0.3)
                 # Set emergency grace before sending rest — if the server rejects
@@ -1910,7 +1904,7 @@ class CharacterAgent:
                 # Without this, every rejected rest from the simple path adds to
                 # the error count and sets a backoff.
                 self._emergency_rest_until = time.time() + 15.0
-                await self.ws_send('combat:rest', {})
+                await self.ws_send(MSG_COMBAT_REST, {})
                 self.is_resting = True
                 self._hp_at_rest_start = self.hp  # Track HP for damage detection
                 self._rest_start_time = time.time()  # Track duration for timeout
@@ -1976,7 +1970,7 @@ class CharacterAgent:
             self.analytics.log(f"[{self.name}] Auto-farm rejected — leaving stale party...")
             self.is_in_party = False  # Clear local state so reseed loop doesn't skip
             self.party_members = {}
-            await self.ws_send('party:leave', {})
+            await self.ws_send(MSG_PARTY_LEAVE, {})
             await asyncio.sleep(3)  # Give server time to process party:leave
             self.analytics.log(f"[{self.name}] Retrying auto-farm after party leave...")
             await self.start_autofarm()
@@ -2000,7 +1994,7 @@ class CharacterAgent:
         await asyncio.sleep(0.5)
         # Phase 1: stop attack — clear current target engagement
         self._target_attack_initiated = False
-        await self.ws_send('combat:stop_attack', {})
+        await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
         await asyncio.sleep(1.0)
         # Phase 2: if no monsters appeared, the auto-farm toggle left server in
         # combat state (sends combat:start WS events). This overrides the IDLE
@@ -2013,7 +2007,7 @@ class CharacterAgent:
             if not self.is_autofarming:
                 self.is_in_party = False
                 self.party_members = {}
-                await self.ws_send('party:leave', {})
+                await self.ws_send(MSG_PARTY_LEAVE, {})
                 await asyncio.sleep(3)
                 await self.start_autofarm()
                 await asyncio.sleep(0.5)
@@ -2021,7 +2015,7 @@ class CharacterAgent:
             await asyncio.sleep(0.5)
             # Phase 3: the toggle re-entered combat — send second stop_attack
             # and wait for the server's ~6-10s combat cooldown to expire.
-            await self.ws_send('combat:stop_attack', {})
+            await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
             await asyncio.sleep(7.0)
             self.is_in_combat = False
             self.is_autofarming = False
@@ -2067,7 +2061,7 @@ class CharacterAgent:
                 else:
                     self.analytics.log(f"[{self.name}] {self._failed_seed_count} dead re-seeds — surfing to next zone")
                     self._prior_hunting_zone = self._hunting_zone_id
-                    await self._surf_to_next_zone()
+                    self._surf_to_next_zone()
                     self._zone_backoff_until = time.time() + 60  # Re-try in 60s
         else:
             self._failed_seed_count = 0
@@ -2086,7 +2080,7 @@ class CharacterAgent:
             self._prior_hunting_zone = None
             self._failed_seed_count = 0
             self._zone_backoff_until = 0
-            await self._surf_to_next_zone()
+            self._surf_to_next_zone()
 
     async def _attack_target(self, target_id: int):
         """Send attack command — game auto-attacks continuously once started.
@@ -2096,9 +2090,9 @@ class CharacterAgent:
         saving ~200ms per target switch."""
         if self._target_attack_initiated:
             return
-        await self.ws_send('combat:select_target', {'targetId': target_id, 'targetType': 'monster'})
+        await self.ws_send(MSG_COMBAT_SELECT_TARGET, {'targetId': target_id, 'targetType': 'monster'})
         await asyncio.sleep(0.1)
-        await self.ws_send('combat:attack', {
+        await self.ws_send(MSG_COMBAT_ATTACK, {
             'targetId': target_id,
             'targetType': 'monster'
         })
@@ -2143,7 +2137,7 @@ class CharacterAgent:
         # Stop combat before traveling — server rejects travel if in combat.
         # Always send stop_attack even if client flags are False — the server
         # may have a stale combat state from a previous session (daemon crash).
-        await self.ws_send('combat:stop_attack', {})
+        await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
         self._target_attack_initiated = False
         self.current_target = None
         self.is_in_combat = False
@@ -2159,15 +2153,15 @@ class CharacterAgent:
         # Suppress "not resting" errors during this toggle — the server may respond with
         # "not resting" if the character is already traveling (harmless).
         self._emergency_rest_until = time.time() + 10.0
-        await self.ws_send('combat:rest', {})
+        await self.ws_send(MSG_COMBAT_REST, {})
         await asyncio.sleep(0.3)
-        await self.ws_send('combat:cancel_rest', {})
+        await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
         self.is_resting = False
         await asyncio.sleep(0.3)
 
         # Also leave party if stale — party state blocks travel too
         if self.is_in_party and not self.partner_agents:
-            await self.ws_send('party:leave', {})
+            await self.ws_send(MSG_PARTY_LEAVE, {})
             self.is_in_party = False
             self.party_members = {}
             await asyncio.sleep(2.0)
@@ -2230,7 +2224,7 @@ class CharacterAgent:
         self._emergency_rest_until = time.time() + 30.0
 
         # Step 1: Stop attack to break combat state
-        await self.ws_send('combat:stop_attack', {})
+        await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
         self._target_attack_initiated = False
         await asyncio.sleep(1.0)
 
@@ -2243,12 +2237,12 @@ class CharacterAgent:
             # Server-side party state blocks auto-farm — leave party and retry
             self.is_in_party = False
             self.party_members = {}
-            await self.ws_send('party:leave', {})
+            await self.ws_send(MSG_PARTY_LEAVE, {})
             await asyncio.sleep(3)
             await self.start_autofarm()
             await asyncio.sleep(0.5)
         await self.stop_autofarm()
-        await self.ws_send('combat:stop_attack', {})
+        await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
         await asyncio.sleep(7.0)  # Server combat timer needs ~6-10s
 
         self.is_in_combat = False
@@ -2257,11 +2251,11 @@ class CharacterAgent:
         self._rest_blocked_until = 0
 
         # Step 3: Try rest with retry loop (same pattern as _check_rest_needed force-exit)
-        for attempt in range(8):  # ~20s total with 2s sleep + 0.5s check
+        for _ in range(8):  # ~20s total with 2s sleep + 0.5s check
             if self.is_dead:
                 break
             self._last_rest_attempt = time.time()
-            await self.ws_send('combat:rest', {})
+            await self.ws_send(MSG_COMBAT_REST, {})
             self.is_resting = True
             self._hp_at_rest_start = self.hp
             self._rest_start_time = time.time()
@@ -2287,12 +2281,12 @@ class CharacterAgent:
                     break
                 # Rest interrupted before reaching target — fall through to retry
                 # Cancel rest cleanly before next attempt
-                await self.ws_send('combat:cancel_rest', {})
+                await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
                 self.is_resting = False
                 await asyncio.sleep(0.5)
                 # Brief force-exit again if we have monsters now
                 if self.monsters:
-                    await self.ws_send('combat:stop_attack', {})
+                    await self.ws_send(MSG_COMBAT_STOP_ATTACK, {})
                     await asyncio.sleep(2.0)
                     await self.start_autofarm()
                     await asyncio.sleep(0.5)
@@ -2305,7 +2299,7 @@ class CharacterAgent:
                 self._emergency_rest_until = time.time() + 30.0
                 await asyncio.sleep(2.0)
 
-        await self.ws_send('combat:cancel_rest', {})
+        await self.ws_send(MSG_COMBAT_CANCEL_REST, {})
         self.is_resting = False
         hp_pct = self.hp / max(self.max_hp, 1)
         mp_pct = self.mp / max(self.max_mp, 1)
@@ -2313,14 +2307,14 @@ class CharacterAgent:
                           f"{'✓ recovered' if recovered else '✗ interrupted'}")
         return recovered
 
-    async def _surf_to_next_zone(self):
+    def _surf_to_next_zone(self):
         """Cycle through reachable hunting zones to find one with activity.
         Instead of upgrading to a 'better' zone, visits all directly-connected
         hunting grounds round-robin. Skips zones that were dead recently (<300s).
         Falls back to find_better_hunting_zone if no zones available."""
         current = self.current_zone_id or self._hunting_zone_id
         try:
-            map_data = self.rest.get('/api/world/map')
+            map_data = self.rest.get(PATH_WORLD_MAP)
             if not isinstance(map_data, dict) or not map_data.get('zones'):
                 return
 
@@ -2439,7 +2433,7 @@ class CharacterAgent:
         except Exception as e:
             self.analytics.track_error(self.name, f'zone surf: {e}')
 
-    async def _find_better_hunting_zone(self):
+    def _find_better_hunting_zone(self):
         """When current hunting zone produces no monsters after 2+ re-seeds,
         search for a better zone using the server zones API.
         Finds hunting grounds with higher level range that cover the character's level
@@ -2447,7 +2441,7 @@ class CharacterAgent:
         current = self._hunting_zone_id
         self.analytics.log(f"[{self.name}] Finding better zone (current: {current})...")
         try:
-            map_data = self.rest.get('/api/world/map')
+            map_data = self.rest.get(PATH_WORLD_MAP)
             if not isinstance(map_data, dict) or not map_data.get('zones'):
                 return
 
@@ -2561,7 +2555,7 @@ class CharacterAgent:
                     self.analytics.log(f"[{self.name}] Town backoff active — attempting DIRECT zone 149 escape before farming")
                     self._hunting_zone_id = 149
                     if self.is_autofarming:
-                        await self.ws_send('combat:toggle_autofarm', {})
+                        await self.ws_send(MSG_COMBAT_TOGGLE_AUTOFARM, {})
                         self.is_autofarming = False
                         await asyncio.sleep(0.3)
                     # ⚠️ CRITICAL: Send DIRECT single-hop to 149, NOT via BFS path.
@@ -2635,7 +2629,7 @@ class CharacterAgent:
             if not getattr(self, '_town_autofarm_attempted', False):
                 self._town_autofarm_attempted = True
                 if not self.is_autofarming and not self.is_dead:
-                    await self.ws_send('combat:toggle_autofarm', {})
+                    await self.ws_send(MSG_COMBAT_TOGGLE_AUTOFARM, {})
                     self.is_autofarming = True
                     self.analytics.log(f"[{self.name}] Auto-farm enabled in zone 1 — waiting out {getattr(self, '_town_auto_backoff', 120) - time.time():.0f}s town backoff")
             return  # Skip zone search entirely while town backoff is active
@@ -2660,7 +2654,7 @@ class CharacterAgent:
                     ], 'connections': conns}
                 else:
                     for _attempt in range(3):
-                        map_data = self.rest.get('/api/world/map')
+                        map_data = self.rest.get(PATH_WORLD_MAP)
                         if isinstance(map_data, dict) and map_data.get('zones'):
                             break
                         await asyncio.sleep(1)
@@ -2805,7 +2799,7 @@ class CharacterAgent:
                         # ticks, the early-return at line 2561-2564 (is_autofarming check)
                         # will skip zone selection entirely while the 120s backoff is active.
                         if not self.is_autofarming:
-                            await self.ws_send('combat:toggle_autofarm', {})
+                            await self.ws_send(MSG_COMBAT_TOGGLE_AUTOFARM, {})
                             self.is_autofarming = True
                             self.analytics.log(f"[{self.name}] Auto-farm enabled in town — productive until backoff expires")
                         return
@@ -2942,7 +2936,7 @@ class CharacterAgent:
             if self.current_zone_id == 1 and not self.is_autofarming:
                 self._town_auto_backoff = time.time() + 120
                 self.analytics.log(f"[{self.name}] Stuck in town — enabling auto-farm as fallback (120s cooldown)")
-                await self.ws_send('combat:toggle_autofarm', {})
+                await self.ws_send(MSG_COMBAT_TOGGLE_AUTOFARM, {})
                 self.is_autofarming = True
         except Exception as e:
             self.analytics.track_error(self.name, f'zone find: {e}')
@@ -3020,7 +3014,6 @@ class CharacterAgent:
         # The old code stopped all attacks at 25% HP and sat idle, causing a death
         # spiral where is_in_combat blocked rest recovery. Now: rest if possible,
         # otherwise fight to the death (death + respawn is faster than slow regen).
-        hp_pct = self.hp / max(self.max_hp, 1)
         if await self._check_rest_needed():
             return  # Now resting (handles all HP levels including < 25%)
 
@@ -3093,10 +3086,9 @@ class CharacterAgent:
                 
                 # If a non-tank has any threat on this monster, it's a threat
                 for cid, threat in threats.items():
-                    if cid != self.char_id:
-                        if threat > 0:
-                            score += 30  # Someone else has aggro
-                            break
+                    if cid != self.char_id and threat > 0:
+                        score += 30  # Someone else has aggro
+                        break
                 
                 # Low-HP monsters die faster = less incoming damage = higher priority
                 score += (1.0 - hp / max(max_hp, 1)) * 25
@@ -3302,7 +3294,7 @@ class CharacterAgent:
             if self._is_skill_gated(c, self.hp / max(self.max_hp, 1), self.mp / max(self.max_mp, 1)):
                 continue
 
-            await self.ws_send('combat:use_skill', {
+            await self.ws_send(MSG_COMBAT_USE_SKILL, {
                 'skillId': sid,
                 'targetId': lowest_cid,
                 'targetType': 'self' if lowest_cid == self.char_id else 'party'
@@ -3467,10 +3459,10 @@ class CharacterAgent:
             # Safety: if target wasn't selected (stale flag from monster respawn),
             # select it first. Server silently ignores use_skill without select_target.
             if not self._target_attack_initiated:
-                await self.ws_send('combat:select_target', {'targetId': target_id, 'targetType': 'monster'})
+                await self.ws_send(MSG_COMBAT_SELECT_TARGET, {'targetId': target_id, 'targetType': 'monster'})
                 await asyncio.sleep(0.1)
                 self._target_attack_initiated = True
-            await self.ws_send('combat:use_skill', {
+            await self.ws_send(MSG_COMBAT_USE_SKILL, {
                 'skillId': sid,
                 'targetId': target_id,
                 'targetType': 'monster'
@@ -3487,21 +3479,12 @@ class CharacterAgent:
             # Wizards (magical/debuff/heal): casting_complete NEVER fires (server bug) —
             # use API cast time with a wizard-specific buffer that accounts for gear castSpeedPct.
             latency = self._get_measured_latency()
-            if skill_info and skill_info.get('type') in ('magical', 'debuff'):
+            if skill_info and skill_info.get('type') in ('magical', 'debuff', 'heal'):  # heal: same empirical logic, different proxy comment
                 # Wizard spells: no completion event — use empirical data if available.
                 # Proxy detection via combat:attack with magical/dot damageType
                 # (lines 643-646) records actual cast times in _record_cast_completion.
                 # After 5+ samples use empirical avg + latency instead of 1.5x buffer
                 # for tighter blocks — estimated +15-25% wizard DPS after convergence.
-                if (sid and self._empirical_cast_samples.get(sid, 0) >= 5
-                        and sid in self._empirical_cast_times):
-                    empirical = self._empirical_cast_times[sid]
-                    block_duration = max(empirical + latency, 0.5)
-                else:
-                    block_duration = max(cast_ms / 1000.0 * 2.0, 1.5) if cast_ms > 0 else 1.5
-            elif skill_info and skill_info.get('type') == 'heal':
-                # Heals: no completion event — use empirical data if available.
-                # Proxy detection via combat:heal_applied (casterId match, line 651).
                 if (sid and self._empirical_cast_samples.get(sid, 0) >= 5
                         and sid in self._empirical_cast_times):
                     empirical = self._empirical_cast_times[sid]
@@ -3707,7 +3690,7 @@ class CharacterAgent:
         return data
 
     
-    async def _load_skills_from_rest(self):
+    def _load_skills_from_rest(self):
         '''Fetch skills and autoConfig from REST API after connect.'''
         self.fetch_skills()
         conf_data = self.rest.get(f'/api/skills/config/{self.char_id}')
@@ -3904,11 +3887,9 @@ class CharacterAgent:
             if trained:
                 # Refresh skill set so the combat AI picks up new levels/spells
                 try:
-                    import asyncio
-                    self._load_skills_from_rest_task = asyncio.get_event_loop().create_task(
-                        self._load_skills_from_rest())
+                    self._load_skills_from_rest()
                 except Exception:
-                    pass
+                    pass  # best-effort refresh; training already applied server-side
             return trained
         except Exception as e:
             self.analytics.log(f"[{self.name}] auto-train failed: {e}")
@@ -4225,7 +4206,7 @@ class CharacterAgent:
                     return 0
             if (self.gold or 0) < (target.get('goldCost') or 0):
                 return 0
-            res = self.rest.post('/api/crafting/craft', {
+            res = self.rest.post(PATH_CRAFTING_CRAFT, {
                 'characterId': self.char_id,
                 'recipeId': target.get('id'),
                 'quantity': 1})
@@ -4294,7 +4275,7 @@ class CharacterAgent:
                     break
             if not target:
                 return 0
-            res = self.rest.post('/api/crafting/craft', {
+            res = self.rest.post(PATH_CRAFTING_CRAFT, {
                 'characterId': self.char_id,
                 'recipeId': target.get('id'),
                 'quantity': 1})
@@ -4435,7 +4416,7 @@ class CharacterAgent:
         if not self.inventory:
             self.fetch_inventory()
         sold = 0
-        for item in list(self.inventory):
+        for item in self.inventory:
             name = item.get('itemName', '').lower()
             item_type = item.get('itemType', '').lower()
             slot = item.get('slot', '')
@@ -4449,11 +4430,7 @@ class CharacterAgent:
                 continue
             is_junk = item_type in JUNK_TYPES
             if not is_junk:
-                for kw in VENDOR_TRASH_KEYWORDS:
-                    if kw in name:
-                        is_junk = True
-                    if not is_junk:
-                        continue
+                is_junk = any(kw in name for kw in VENDOR_TRASH_KEYWORDS)
             result = self.sell_item(npc_id, slot, qty)
             if isinstance(result, dict) and result.get('status') == 'ok':
                 sold += qty
@@ -4618,7 +4595,7 @@ class CharacterAgent:
 
     
     def craft_recipe(self, recipe_id=None, quantity=None):
-        return self.rest.post('/api/crafting/craft', {
+        return self.rest.post(PATH_CRAFTING_CRAFT, {
             'characterId': self.char_id,
             'recipeId': recipe_id,
             'quantity': quantity })

@@ -5,8 +5,11 @@ import time
 import websockets
 from gr2_config import WS_BASE
 
+TRAVEL_TIMEOUT_S = 45  # travel budget; callers use the default
+
+
 # === WS COMMAND ===
-async def ws_travel(token, char_id, target_zone, timeout=45):
+async def ws_travel(token, char_id, target_zone):
     """Travel to target zone via WebSocket. Returns True/False/error string."""
     try:
         import websockets
@@ -16,7 +19,7 @@ async def ws_travel(token, char_id, target_zone, timeout=45):
     # Use destination-only approach: server knows current location
     ws_url = f"{WS_BASE}/ws?token={token}&characterId={char_id}"
     try:
-        async with asyncio.timeout(timeout):
+        async with asyncio.timeout(TRAVEL_TIMEOUT_S):
             async with websockets.connect(ws_url, ping_interval=10, ping_timeout=5) as ws:
                 # Drain init messages
                 for _ in range(10):

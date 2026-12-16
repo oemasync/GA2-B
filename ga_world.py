@@ -1,4 +1,5 @@
 """Module ga_world — extracted from grimeage_agent.py (behavior-preserving split)."""
+__all__ = ['ZoneInfo', 'WorldData']
 from typing import NamedTuple
 class ZoneInfo(NamedTuple):
     id: int
@@ -90,7 +91,9 @@ class WorldData:
                     queue.append(target)
         if not found:
             return None
-        # Reconstruct path
+        return self._reconstruct_path(visited, from_zone, to_zone)
+
+    def _reconstruct_path(self, visited, from_zone, to_zone):
         path = [to_zone]
         while path[-1] != from_zone:
             path.append(visited[path[-1]])

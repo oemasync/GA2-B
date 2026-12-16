@@ -1,4 +1,5 @@
 """Module ga_db — extracted from grimeage_agent.py (behavior-preserving split)."""
+__all__ = ['init_db']
 import sqlite3
 from ga_config import DB_PATH
 

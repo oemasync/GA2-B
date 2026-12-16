@@ -24,6 +24,20 @@ ZONES = {1069: 53, 1070: 64188, 1071: 64188}
 def log(m):
     print(f'[{time.strftime("%H:%M:%S")}] {m}', flush=True)
 
+_BAG_TO_SLOT = {
+    'Arcane Staff': 'main_hand', 'Steel Plate': 'body', 'Steel Greaves': 'legs',
+    'Steel Helm': 'head', 'Steel Gauntlets': 'gloves', 'Steel Boots': 'boots'}
+
+
+def _equip_map(bag):
+    equip_map = {}
+    for b in bag:
+        nm = b.get('itemName')
+        if nm in _BAG_TO_SLOT:
+            equip_map[_BAG_TO_SLOT[nm]] = b.get('id')
+    return equip_map
+
+
 async def main():
     r = RestClient(ACCOUNT_EMAIL, ACCOUNT_PASSWORD)
     r.login()
@@ -72,22 +86,7 @@ async def main():
 
     # 4. Equip the staff + best armor via inventory equip
     inv = r.get('/api/inventory/1069')
-    bag = inv.get('bag') or []
-    equip_map = {}
-    for b in bag:
-        nm = b.get('itemName')
-        if nm == 'Arcane Staff':
-            equip_map['main_hand'] = b.get('id')
-        elif nm == 'Steel Plate':
-            equip_map['body'] = b.get('id')
-        elif nm == 'Steel Greaves':
-            equip_map['legs'] = b.get('id')
-        elif nm == 'Steel Helm':
-            equip_map['head'] = b.get('id')
-        elif nm == 'Steel Gauntlets':
-            equip_map['gloves'] = b.get('id')
-        elif nm == 'Steel Boots':
-            equip_map['boots'] = b.get('id')
+    equip_map = _equip_map(inv.get('bag') or [])
     for slot, inv_id in equip_map.items():
         res = r.post('/api/inventory/1069/equip', {'inventoryId': inv_id})
         log(f'Equip {slot}: {res}')
