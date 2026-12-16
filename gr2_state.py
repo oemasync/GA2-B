@@ -84,7 +84,7 @@ class State:
         if char_class == 'tank':
             return [a for a in tree if a.get('pdef', 0) > current_pdef and a['min_lv'] <= min_lv]
         else:
-            return [a for a in tree if a.get('pdef', 0) > current_pdef and a['min_lv'] <= min_lv]
+            return [a for a in tree if a.get('mdef', 0) > current_mdef and a['min_lv'] <= min_lv]
 
 
 

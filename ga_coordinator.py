@@ -106,7 +106,7 @@ class AgentCoordinator:
             try:
                 await self._tick()
             except asyncio.CancelledError:
-                break
+                raise
             except Exception as e:
                 self.analytics.track_error('Coordinator', f'Main loop: {e}')
             await asyncio.sleep(5)

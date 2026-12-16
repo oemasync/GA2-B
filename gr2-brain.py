@@ -31,6 +31,15 @@ if not CREDENTIALS:
     sys.exit(1)
 
 
+def _read_text(path):
+    with open(path) as f:
+        return f.read()
+
+
+def _open_append(path):
+    return open(path, 'a')
+
+
 async def main():
     # ─────────────────────────────────────────────────
     # 0a. CRON LOCK WATCHDOG — Remove stale .tick.lock
@@ -91,10 +100,11 @@ async def main():
         daemon_script = combat_daemon_script
         daemon_pid_file = os.path.expanduser('~/.hermes/gr2-combat-daemon.pid')
     daemon_running = False
+    pid = None
     if os.path.exists(daemon_pid_file):
         try:
-            with open(daemon_pid_file) as f:
-                pid = int(f.read().strip())
+            pid_text = await asyncio.to_thread(_read_text, daemon_pid_file)
+            pid = int(pid_text.strip())
             # Check if pid is alive and is our daemon
             os.kill(pid, 0)  # signal 0 = check existence
             daemon_running = True
@@ -107,16 +117,19 @@ async def main():
     if not daemon_running:
         label = 'Autofarm supervisor' if os.path.exists(supervisor_script) else 'Combat daemon'
         print(f"  🔧 {label} not running — starting it...")
-        subprocess.Popen(
-            [sys.executable, daemon_script],
-            stdout=open(LOG_FILE, 'a'),
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True
-        )
+        # Detached daemon: start_new_session so it outlives this cron run;
+        # deliberately not awaited (fire-and-forget) — only the spawn is awaited.
+        log_fh = await asyncio.to_thread(_open_append, LOG_FILE)
+        try:
+            await asyncio.create_subprocess_exec(
+                sys.executable, daemon_script,
+                stdout=log_fh, stderr=asyncio.subprocess.STDOUT,
+                stdin=asyncio.subprocess.DEVNULL,
+                start_new_session=True)
+        finally:
+            log_fh.close()
         print(f"  ✅ {label} launched (check logs: {LOG_FILE})")
     else:
-        pid = int(open(daemon_pid_file).read().strip())
         print(f"  ✅ Supervisor/daemon running (PID {pid})")
 
     # ─────────────────────────────────────────────────

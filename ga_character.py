@@ -1362,7 +1362,7 @@ class CharacterAgent:
             try:
                 await self._combat_tick()
             except asyncio.CancelledError:
-                break
+                raise
             except Exception as e:
                 self.analytics.track_error(self.name, f"Combat tick: {e}")
             # Refresh stats every 30s wall-clock to pick up gear/upgrade changes

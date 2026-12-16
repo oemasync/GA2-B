@@ -104,6 +104,11 @@ _last_attempt = {cid: 0.0 for cid in CHARACTERS}
 _sheltered = {}  # cid -> sheltered_since (ts)
 
 
+def _write_text(path, text):
+    with open(path, 'w') as f:
+        f.write(text)
+
+
 def log(msg):
     line = f"[{time.strftime('%H:%M:%S')}] {msg}"
     print(line, flush=True)
@@ -719,8 +724,7 @@ async def main():
         try:
             await asyncio.sleep(CYCLE_S)
             try:
-                with open(PID_FILE, 'w') as f:
-                    f.write(str(os.getpid()))
+                await asyncio.to_thread(_write_text, PID_FILE, str(os.getpid()))
             except OSError:
                 pass
             snap = snapshot(r)
@@ -767,13 +771,14 @@ async def main():
                 rates = report_rates(snap)
                 log(f'rates {json.dumps(rates)}')
                 try:
-                    with open(STATE_FILE, 'w') as f:
-                        json.dump({'ts': time.time(), 'chars': rates}, f, indent=1, default=str)
+                    await asyncio.to_thread(
+                        _write_text, STATE_FILE,
+                        json.dumps({'ts': time.time(), 'chars': rates}, indent=1, default=str))
                 except OSError:
                     pass
                 last_rate_log = time.time()
         except asyncio.CancelledError:
-            break
+            raise
         except Exception as e:
             log(f'cycle error: {e}')
             await asyncio.sleep(5)

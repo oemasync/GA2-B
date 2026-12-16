@@ -12,7 +12,11 @@ class RestClient:
     def __init__(self, email, password):
         self.email = email
         self.password = password
-        self.ctx = ssl.create_default_context()
+        self.ctx = ssl.create_default_context(purpose=ssl.Purpose.SERVER_AUTH)
+        # Require TLS 1.2+ (B274): create_default_context already defaults to
+        # TLS 1.3-capable secure defaults on Python 3.10+; pin the floor explicitly
+        # so older/weaker negotiation can never silently downgrade.
+        self.ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         self.token = None
         self.refresh_token = None
         self._last_error = None

@@ -28,6 +28,15 @@ def log(msg):
     print(f'[{ts}] {msg}', flush=True)
 
 
+def _open_append(path):
+    return open(path, 'a')
+
+
+def _write_pid(path):
+    with open(path, 'w') as f:
+        f.write(str(os.getpid()))
+
+
 async def main():
     coord = AgentCoordinator()
 
@@ -38,14 +47,13 @@ async def main():
     signal.signal(signal.SIGTERM, lambda *a: shutdown())
     signal.signal(signal.SIGINT, lambda *a: shutdown())
 
-    with open(PID_FILE, 'w') as f:
-        f.write(str(os.getpid()))
+    await asyncio.to_thread(_write_pid, PID_FILE)
 
     try:
         # Redirect stdout to log file for daemon mode
         orig_stdout = sys.stdout
         try:
-            log_fh = open(LOG_FILE, 'a')
+            log_fh = await asyncio.to_thread(_open_append, LOG_FILE)
             log_fh.reconfigure(line_buffering=True)  # flush every line — block buffering hides logs until 8KB
             sys.stdout = log_fh
         except OSError:
